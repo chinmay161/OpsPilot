@@ -1,10 +1,10 @@
 .env
 .env.local
 *.db
-*.sqlite
-*.sqlite3
+*.sqlite*
 __pycache__/
 *.py[cod]
+*.pyc
 .pytest_cache/
 .venv/
 venv/
