@@ -640,9 +640,12 @@ function wireEvents() {
 
   const handleSeed = async () => {
     try {
-      await apiFetch("/api/v1/demo/seed", { method: "POST" });
+      const seedRes = await apiFetch("/api/v1/demo/seed", { method: "POST" });
       showToast("Seeded 4 realistic customer journeys (0 Kipps live credits used).", "ok");
-      await refreshDashboard();
+      const firstLead =
+        seedRes.overview?.leads?.find((l) => l.phone === "+919820112233") ||
+        seedRes.overview?.leads?.[0];
+      await refreshDashboard(firstLead?.phone || null);
     } catch (err) {
       showToast(err.message, "error");
     }
