@@ -21,6 +21,12 @@ services:
         value: "*"
       - key: LLM_MODELS
         value: gemini/gemini-2.5-flash,openai/gpt-4o-mini
+      - key: LLM_KEY_RETRIES
+        value: "1"
+      - key: LLM_RETRY_DELAY_SECONDS
+        value: "0.25"
+      - key: LLM_KEY_COOLDOWN_SECONDS
+        value: "60"
       - key: KIPPS_API_BASE_URL
         value: https://api.kipps.ai
       - key: DATABASE_URL
@@ -39,7 +45,13 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_API_KEYS
+        sync: false
       - key: OPENAI_API_KEY
         sync: false
+      - key: OPENAI_API_KEYS
+        sync: false
       - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_API_KEYS
         sync: false
