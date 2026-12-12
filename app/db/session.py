@@ -6,7 +6,7 @@ import re
 from collections.abc import Generator
 from typing import Optional
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -75,8 +75,23 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def init_db(target_engine: Optional[Engine] = None) -> None:
-    """Register ORM models and create all database tables."""
+    """Register ORM models, create tables, and apply safe additive column upgrades."""
     from app.db import models  # noqa: F401
     from app.db.models import Base
 
-    Base.metadata.create_all(bind=target_engine or engine)
+    bound_engine = target_engine or engine
+    Base.metadata.create_all(bind=bound_engine)
+
+    # Lightweight additive column check for existing SQLite/Postgres databases (e.g. opspilot.db)
+    insp = inspect(bound_engine)
+    if insp.has_table("follow_ups"):
+        existing_cols = {col["name"] for col in insp.get_columns("follow_ups")}
+        with bound_engine.begin() as conn:
+            if "requires_template" not in existing_cols:
+                conn.execute(
+                    text("ALTER TABLE follow_ups ADD COLUMN requires_template BOOLEAN NOT NULL DEFAULT FALSE")
+                )
+            if "template_name" not in existing_cols:
+                conn.execute(
+                    text("ALTER TABLE follow_ups ADD COLUMN template_name VARCHAR(128)")
+                )

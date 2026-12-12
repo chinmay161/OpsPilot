@@ -65,6 +65,8 @@ def _serialize_followup(row: FollowUp) -> dict[str, Any]:
         "channel": row.channel,
         "scheduled_for": _as_utc(row.scheduled_for).isoformat(),
         "message_template": row.message_template,
+        "requires_template": bool(getattr(row, "requires_template", False)),
+        "template_name": getattr(row, "template_name", None),
         "status": row.status,
         "created_at": _as_utc(row.created_at).isoformat(),
         "executed_at": _as_utc(row.executed_at).isoformat() if row.executed_at else None,
@@ -296,6 +298,13 @@ class FollowUpService:
         step1_hours = 12 if (payment_link_generated or appointment_booked) else 24
         step1_msg = _localized_step1_message(lang, context)
         step2_msg = _localized_step2_message(lang, context)
+        if payment_link_generated:
+            step1_template = "opspilot_payment_reminder_12h"
+        elif appointment_booked:
+            step1_template = "opspilot_appointment_reminder_12h"
+        else:
+            step1_template = "opspilot_quote_reminder_24h"
+        step2_template = "opspilot_offer_48h"
 
         customer_name = context.get("customer_name") or "Customer"
         product_name = context.get("product_name") or "Furniture Enquiry"
@@ -321,29 +330,37 @@ class FollowUpService:
                 FollowUpChannel.WHATSAPP.value,
                 now + timedelta(hours=step1_hours),
                 step1_msg,
+                True,
+                step1_template,
             ),
             (
                 2,
                 FollowUpChannel.WHATSAPP.value,
                 now + timedelta(hours=48),
                 step2_msg,
+                True,
+                step2_template,
             ),
             (
                 3,
                 FollowUpChannel.VOICE.value,
                 now + timedelta(hours=72),
                 json.dumps(voice_script_context, ensure_ascii=False),
+                False,
+                None,
             ),
             (
                 4,
                 FollowUpChannel.OWNER_ALERT.value,
                 now + timedelta(hours=76),
                 owner_alert_msg,
+                False,
+                None,
             ),
         ]
 
         created_rows: list[FollowUp] = []
-        for step_num, channel, scheduled_for, template in specs:
+        for step_num, channel, scheduled_for, template, req_tpl, tpl_name in specs:
             row = FollowUp(
                 id=f"fu_{uuid4().hex[:12]}",
                 phone=norm_phone,
@@ -351,6 +368,8 @@ class FollowUpService:
                 channel=channel,
                 scheduled_for=scheduled_for,
                 message_template=template,
+                requires_template=req_tpl,
+                template_name=tpl_name,
                 status=FollowUpStatus.PENDING.value,
             )
             self.db.add(row)
@@ -382,13 +401,19 @@ class FollowUpService:
 
         if job.channel == FollowUpChannel.WHATSAPP.value:
             action_result = self.kipps_client.send_whatsapp_message(
-                job.phone, job.message_template
+                job.phone,
+                job.message_template,
+                template_name=getattr(job, "template_name", None),
+                requires_template=bool(getattr(job, "requires_template", False)),
             )
             self.kipps_client.update_stage_and_tags(
                 phone=job.phone,
                 stage=current_stage,
                 add_tags=[f"Follow-up Sent (Step {job.step_number})"],
-                custom_fields={"last_followup_step": job.step_number},
+                custom_fields={
+                    "last_followup_step": job.step_number,
+                    "last_template_name": getattr(job, "template_name", None),
+                },
             )
             job.status = FollowUpStatus.SENT.value
 
@@ -410,14 +435,21 @@ class FollowUpService:
                     add_tags=["Voice Fallback Triggered"],
                     custom_fields={"last_followup_step": job.step_number},
                 )
+                job.status = FollowUpStatus.SENT.value
             except Exception as exc:
+                err_msg = str(exc)
+                is_disabled = "KIPPS_VOICE_ENABLED=false" in err_msg or "disabled" in err_msg.lower()
+                job.status = (
+                    FollowUpStatus.SKIPPED.value
+                    if is_disabled
+                    else FollowUpStatus.FAILED.value
+                )
                 action_result = {
                     "channel": "voice",
                     "phone": job.phone,
-                    "status": "voice_skipped_or_blocked",
-                    "error": str(exc),
+                    "status": "voice_skipped" if is_disabled else "voice_failed",
+                    "error": err_msg,
                 }
-            job.status = FollowUpStatus.SENT.value
 
         elif job.channel == FollowUpChannel.OWNER_ALERT.value:
             summary = self._build_owner_summary(job.phone, job.message_template)

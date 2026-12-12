@@ -16,6 +16,7 @@ from app.db.models import (
     ContactMirror,
     Conversation,
     FollowUp,
+    KippsOutbox,
     ProcessedMessage,
     Quotation,
     utcnow,
@@ -283,9 +284,23 @@ def get_dashboard_overview(
     activity.sort(key=lambda item: item["timestamp"], reverse=True)
     recent_activity = activity[:25]
 
+    outbox_rows = list(
+        db.scalars(select(KippsOutbox).order_by(KippsOutbox.id.desc()).limit(25))
+    )
     outbox: list[dict[str, Any]] = []
-    if isinstance(client, MockKippsClient):
-        outbox = list(reversed(client.outbox[-25:]))
+    for ob in outbox_rows:
+        parsed_payload = _safe_json_loads(ob.payload_json, None)
+        if isinstance(parsed_payload, dict):
+            outbox.append(parsed_payload)
+        else:
+            outbox.append(
+                {
+                    "channel": ob.channel,
+                    "phone": ob.phone,
+                    "status": ob.mode,
+                    "timestamp": _as_utc(ob.created_at).isoformat(),
+                }
+            )
 
     return {
         "business": {
@@ -444,6 +459,7 @@ def reset_demo_data(
         Quotation,
         Appointment,
         FollowUp,
+        KippsOutbox,
     ):
         db.execute(delete(model))
     db.commit()
@@ -460,6 +476,7 @@ def reset_demo_data(
             "quotations",
             "appointments",
             "follow_ups",
+            "kipps_outbox",
         ],
     }
 

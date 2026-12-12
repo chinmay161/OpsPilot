@@ -40,6 +40,8 @@ class FollowUpStatus(str, Enum):
     SENT = "SENT"
     CANCELLED = "CANCELLED"
     ESCALATED = "ESCALATED"
+    FAILED = "FAILED"
+    SKIPPED = "SKIPPED"
 
 
 class FollowUpChannel(str, Enum):

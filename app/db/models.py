@@ -110,12 +110,29 @@ class FollowUp(Base):
         DateTime(timezone=True), nullable=False
     )
     message_template: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    requires_template: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    template_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="PENDING", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
     executed_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+
+
+class KippsOutbox(Base):
+    """Persisted outbound message log for MockKippsClient across requests and restarts."""
+
+    __tablename__ = "kipps_outbox"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    phone: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
     )
 
 

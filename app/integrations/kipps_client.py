@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 from typing import Any, Optional, Protocol, runtime_checkable
 from uuid import uuid4
 
@@ -11,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.db.models import ContactMirror, KippsUsageLog
+from app.db.models import ContactMirror, KippsOutbox, KippsUsageLog
 from app.db.session import normalize_phone
 from app.models.schemas import ConversationSummary, KippsContact, LeadStage
 
@@ -56,7 +57,13 @@ class KippsClient(Protocol):
         custom_fields: dict[str, Any],
     ) -> KippsContact: ...
 
-    def send_whatsapp_message(self, phone: str, text: str) -> dict[str, Any]: ...
+    def send_whatsapp_message(
+        self,
+        phone: str,
+        text: str,
+        template_name: Optional[str] = None,
+        requires_template: bool = False,
+    ) -> dict[str, Any]: ...
 
     def trigger_voice_call(
         self, phone: str, script_context: dict[str, Any]
@@ -201,6 +208,17 @@ class MockKippsClient:
             )
         )
 
+    def _record_outbox(self, channel: str, phone: str, entry: dict[str, Any]) -> None:
+        self.outbox.append(entry)
+        self.db.add(
+            KippsOutbox(
+                mode="mock",
+                channel=channel,
+                phone=phone,
+                payload_json=json.dumps(entry, ensure_ascii=False),
+            )
+        )
+
     def get_contact_by_phone(self, phone: str) -> Optional[KippsContact]:
         norm_phone = normalize_phone(phone)
         row = self.db.get(ContactMirror, norm_phone)
@@ -232,16 +250,24 @@ class MockKippsClient:
         self.db.commit()
         return updated
 
-    def send_whatsapp_message(self, phone: str, text: str) -> dict[str, Any]:
+    def send_whatsapp_message(
+        self,
+        phone: str,
+        text: str,
+        template_name: Optional[str] = None,
+        requires_template: bool = False,
+    ) -> dict[str, Any]:
         norm_phone = normalize_phone(phone)
         entry: dict[str, Any] = {
             "channel": "whatsapp",
             "phone": norm_phone,
             "text": text,
+            "requires_template": bool(requires_template),
+            "template_name": template_name,
             "status": "mock_sent",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        self.outbox.append(entry)
+        self._record_outbox("whatsapp", norm_phone, entry)
         self._log_usage("send_whatsapp_message", norm_phone)
         self.db.commit()
         return entry
@@ -258,7 +284,7 @@ class MockKippsClient:
             "status": "mock_triggered",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        self.outbox.append(entry)
+        self._record_outbox("voice", norm_phone, entry)
         self._log_usage("trigger_voice_call", norm_phone)
         self.db.commit()
         return entry
@@ -274,7 +300,7 @@ class MockKippsClient:
             "status": "mock_handed_off",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        self.outbox.append(entry)
+        self._record_outbox("human_handoff", norm_phone, entry)
         self._log_usage("handoff_to_human", norm_phone)
         self.db.commit()
         return entry
@@ -450,13 +476,21 @@ class LiveKippsClient:
         )
         return updated
 
-    def send_whatsapp_message(self, phone: str, text: str) -> dict[str, Any]:
+    def send_whatsapp_message(
+        self,
+        phone: str,
+        text: str,
+        template_name: Optional[str] = None,
+        requires_template: bool = False,
+    ) -> dict[str, Any]:
         norm_phone = normalize_phone(phone)
         contact = self.get_contact_by_phone(norm_phone)
         payload = {
             "event_type": "whatsapp_message",
             "phone": norm_phone,
             "message": text,
+            "requires_template": bool(requires_template),
+            "template_name": template_name,
             "contact_name": contact.name if contact else None,
             "lead_stage": contact.stage.value if contact else LeadStage.NEW_LEAD.value,
         }
