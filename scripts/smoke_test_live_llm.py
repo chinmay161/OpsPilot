@@ -1,0 +1,159 @@
+"""Standalone live-LLM smoke test using LLM_MODE=live and KIPPS_MODE=mock (0 Kipps credits)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import time
+from typing import Any
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from sqlalchemy.orm import sessionmaker
+
+from app.core.config import Settings
+from app.db.session import get_engine, init_db
+from app.graph.workflow import run_opspilot_turn
+from app.integrations.kipps_client import MockKippsClient
+from app.models.schemas import InboundMessageEvent
+from app.services.llm_client import LLMClient
+
+
+def _has_devanagari(text: str) -> bool:
+    return any("\u0900" <= ch <= "\u097f" for ch in text)
+
+
+def main() -> int:
+    env_settings = Settings()
+    has_live_key = any(
+        [
+            bool(env_settings.GEMINI_API_KEY.strip()),
+            bool(env_settings.OPENAI_API_KEY.strip()),
+            bool(env_settings.GROQ_API_KEY.strip()),
+        ]
+    )
+    if not has_live_key:
+        print(
+            "ERROR: No live LLM API key configured (set GEMINI_API_KEY, OPENAI_API_KEY, or GROQ_API_KEY).",
+            file=sys.stderr,
+        )
+        return 1
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "smoke_live_llm.db"
+        settings = Settings(
+            DATABASE_URL=f"sqlite:///{db_path}",
+            KIPPS_MODE="mock",
+            LLM_MODE="live",
+            LLM_MODELS=env_settings.LLM_MODELS,
+            GEMINI_API_KEY=env_settings.GEMINI_API_KEY,
+            OPENAI_API_KEY=env_settings.OPENAI_API_KEY,
+            GROQ_API_KEY=env_settings.GROQ_API_KEY,
+        )
+        engine = get_engine(settings.DATABASE_URL)
+        init_db(target_engine=engine)
+        SessionLocal = sessionmaker(
+            bind=engine,
+            autocommit=False,
+            autoflush=False,
+            expire_on_commit=False,
+        )
+
+        scenarios: list[dict[str, Any]] = [
+            {
+                "name": "1. English Bulk Purchase",
+                "event": InboundMessageEvent(
+                    message_id="smoke-en-1",
+                    phone="+919876543210",
+                    sender_name="Rohan Mehta",
+                    text="Hi, I need 25 ergonomic office chairs for my Pune office, budget around 2.5 lakh",
+                ),
+                "check": lambda res: (
+                    res["language"] == "en"
+                    and res["qualification"]["intent"] == "BULK_PURCHASE"
+                    and str(res["business_action_result"].get("quote_id", "")).startswith("QT-")
+                    and res["escalated"] is False
+                ),
+            },
+            {
+                "name": "2. Discount Escalation (18%)",
+                "event": InboundMessageEvent(
+                    message_id="smoke-disc-1",
+                    phone="+919822012345",
+                    sender_name="Priya Nair",
+                    text="Can you give me 18% discount on 15 standing desks?",
+                ),
+                "check": lambda res: (
+                    res["escalated"] is True
+                    and "human_handoff_triggered" in res["actions_taken"]
+                ),
+            },
+            {
+                "name": "3. Hindi Enquiry",
+                "event": InboundMessageEvent(
+                    message_id="smoke-hi-1",
+                    phone="+919820011122",
+                    sender_name="Amit Sharma",
+                    text="नमस्ते, मुझे 10 ऑफिस चेयर चाहिए, कीमत और स्टॉक बताइए",
+                ),
+                "check": lambda res: (
+                    res["language"] == "hi" and _has_devanagari(res["reply_text"])
+                ),
+            },
+            {
+                "name": "4. Marathi Enquiry",
+                "event": InboundMessageEvent(
+                    message_id="smoke-mr-1",
+                    phone="+919820033344",
+                    sender_name="Sneha Kulkarni",
+                    text="नमस्कार, 6 सीटर कॉन्फरन्स टेबलची किंमत किती आहे आणि स्टॉकमध्ये आहे का?",
+                ),
+                "check": lambda res: (
+                    res["language"] == "mr" and _has_devanagari(res["reply_text"])
+                ),
+            },
+        ]
+
+        failures = 0
+        with SessionLocal() as db:
+            kipps = MockKippsClient(db, settings=settings)
+            llm = LLMClient(settings=settings)
+
+            for sc in scenarios:
+                t0 = time.perf_counter()
+                res = run_opspilot_turn(
+                    db=db,
+                    event=sc["event"],
+                    send_via_kipps=True,
+                    kipps_client=kipps,
+                    llm_client=llm,
+                    settings=settings,
+                )
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                passed = bool(sc["check"](res))
+                if not passed:
+                    failures += 1
+
+                qual = res.get("qualification") or {}
+                contact = res.get("contact") or {}
+                preview = " ".join(str(res.get("reply_text") or "").split())[:180]
+                print(f"\n[{('PASS' if passed else 'FAIL')}] {sc['name']} ({elapsed_ms} ms)")
+                print(
+                    f"  lang={res.get('language')} | intent={qual.get('intent')} | "
+                    f"score={qual.get('lead_score')} | stage={contact.get('stage')} | "
+                    f"escalated={res.get('escalated')}"
+                )
+                print(f"  actions={res.get('actions_taken')}")
+                print(f"  reply_preview={preview}")
+
+        engine.dispose()
+
+    print(f"\nSummary: {len(scenarios) - failures}/{len(scenarios)} live-LLM smoke tests passed.")
+    return 1 if failures > 0 else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
