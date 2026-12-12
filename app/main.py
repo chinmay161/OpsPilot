@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI
 
+from app.api.routes import router as api_router
 from app.core.config import get_settings, load_business_config
 from app.db.session import init_db
 
@@ -24,6 +25,7 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.include_router(api_router)
 
 
 @app.get("/health")
