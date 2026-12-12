@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from enum import Enum
 from typing import Any, Optional
 from uuid import uuid4
 
+import httpx
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -20,7 +22,11 @@ from app.core.config import BusinessConfig, Settings, get_settings, load_busines
 from app.db.models import Conversation, ProcessedMessage, Quotation
 from app.db.session import normalize_phone
 from app.graph.state import OpsPilotState
-from app.integrations.kipps_client import KippsClient, get_kipps_client
+from app.integrations.kipps_client import (
+    CreditLimitExceededError,
+    KippsClient,
+    get_kipps_client,
+)
 from app.models.schemas import (
     ConversationSummary,
     InboundMessageEvent,
@@ -33,6 +39,8 @@ from app.models.schemas import (
 from app.services.business_actions import BusinessActionsService
 from app.services.followup_service import FollowUpService
 from app.services.llm_client import LLMClient
+
+logger = logging.getLogger(__name__)
 
 _ACTIONABLE_INTENTS = frozenset(
     {
@@ -424,7 +432,9 @@ def build_opspilot_graph(
             }
             if sender_name:
                 new_contact_kwargs["name"] = sender_name
-            contact = kipps.upsert_contact(KippsContact(**new_contact_kwargs))
+            contact = kipps.upsert_contact(
+                KippsContact(**new_contact_kwargs), sync_remote=False
+            )
             is_returning = False
             detail = f"Created new contact {contact.contact_id} ({norm_phone})"
         else:
@@ -874,26 +884,41 @@ def build_opspilot_graph(
         elif entities.get("product"):
             upsert_payload["interested_product"] = str(entities["product"])
 
-        kipps.upsert_contact(KippsContact(**upsert_payload))
+        kipps.upsert_contact(KippsContact(**upsert_payload), sync_remote=False)
 
         custom_fields: dict[str, Any] = {"last_intent": intent, "last_language": lang_code.lower()}
         if action_res.get("quote_id"):
             custom_fields["last_quote_id"] = action_res["quote_id"]
             custom_fields["last_quote_total_inr"] = action_res.get("total_inr")
 
-        updated_contact = kipps.update_stage_and_tags(
-            phone=norm_phone,
-            stage=LeadStage(target_stage),
-            add_tags=tags,
-            custom_fields=custom_fields,
-        )
+        trace_status = "ok"
+        trace_detail = f"stage={target_stage}, tags={tags}"
+        try:
+            updated_contact = kipps.update_stage_and_tags(
+                phone=norm_phone,
+                stage=LeadStage(target_stage),
+                add_tags=tags,
+                custom_fields=custom_fields,
+            )
+        except (httpx.HTTPError, ValueError, CreditLimitExceededError) as exc:
+            logger.warning("Kipps CRM sync warning in crm_update for %s: %s", norm_phone, exc)
+            trace_status = "warning"
+            trace_detail = f"{trace_detail}; crm_sync_warning:{exc}"
+            updated_contact = kipps.get_contact_by_phone(norm_phone) or KippsContact(
+                **{
+                    **upsert_payload,
+                    "stage": LeadStage(target_stage),
+                    "tags": list(dict.fromkeys([*(contact_dict.get("tags") or []), *tags])),
+                    "custom_fields": {**(contact_dict.get("custom_fields") or {}), **custom_fields},
+                }
+            )
 
         trace = _append_trace(
             state,
             "crm_update",
             t0,
-            "ok",
-            f"stage={target_stage}, tags={tags}",
+            trace_status,
+            trace_detail,
         )
         return {
             "contact": updated_contact.model_dump(mode="json"),
@@ -920,14 +945,26 @@ def build_opspilot_graph(
 
         interim_state: OpsPilotState = {**state, "actions_taken": actions_taken}
         summary_obj = _build_conversation_summary(interim_state)
-        kipps.handoff_to_human(norm_phone, summary_obj)
+        trace_detail = (
+            f"Human handoff triggered ({state.get('escalation_reason')}); "
+            f"cancelled {cancelled} follow-ups"
+        )
+        try:
+            kipps.handoff_to_human(norm_phone, summary_obj)
+        except (httpx.HTTPError, ValueError, CreditLimitExceededError) as exc:
+            logger.warning(
+                "Kipps handoff sync warning in handle_escalation for %s: %s",
+                norm_phone,
+                exc,
+            )
+            trace_detail = f"{trace_detail}; crm_sync_warning:{exc}"
 
         trace = _append_trace(
             state,
             "handle_escalation",
             t0,
             "escalated",
-            f"Human handoff triggered ({state.get('escalation_reason')}); cancelled {cancelled} follow-ups",
+            trace_detail,
         )
         return {
             "actions_taken": actions_taken,
