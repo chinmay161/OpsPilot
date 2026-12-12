@@ -29,15 +29,12 @@ def _has_devanagari(text: str) -> bool:
 def main() -> int:
     env_settings = Settings()
     has_live_key = any(
-        [
-            bool(env_settings.GEMINI_API_KEY.strip()),
-            bool(env_settings.OPENAI_API_KEY.strip()),
-            bool(env_settings.GROQ_API_KEY.strip()),
-        ]
+        bool(env_settings.get_provider_api_keys(p))
+        for p in ("gemini", "groq", "openai")
     )
     if not has_live_key:
         print(
-            "ERROR: No live LLM API key configured (set GEMINI_API_KEY, OPENAI_API_KEY, or GROQ_API_KEY).",
+            "ERROR: No live LLM API key configured (set GEMINI_API_KEY(S), OPENAI_API_KEY(S), or GROQ_API_KEY(S)).",
             file=sys.stderr,
         )
         return 1
@@ -50,8 +47,14 @@ def main() -> int:
             LLM_MODE="live",
             LLM_MODELS=env_settings.LLM_MODELS,
             GEMINI_API_KEY=env_settings.GEMINI_API_KEY,
+            GEMINI_API_KEYS=env_settings.GEMINI_API_KEYS,
             OPENAI_API_KEY=env_settings.OPENAI_API_KEY,
+            OPENAI_API_KEYS=env_settings.OPENAI_API_KEYS,
             GROQ_API_KEY=env_settings.GROQ_API_KEY,
+            GROQ_API_KEYS=env_settings.GROQ_API_KEYS,
+            LLM_KEY_RETRIES=env_settings.LLM_KEY_RETRIES,
+            LLM_RETRY_DELAY_SECONDS=env_settings.LLM_RETRY_DELAY_SECONDS,
+            LLM_KEY_COOLDOWN_SECONDS=env_settings.LLM_KEY_COOLDOWN_SECONDS,
         )
         engine = get_engine(settings.DATABASE_URL)
         init_db(target_engine=engine)
@@ -121,6 +124,8 @@ def main() -> int:
         with SessionLocal() as db:
             kipps = MockKippsClient(db, settings=settings)
             llm = LLMClient(settings=settings)
+            print(f"Configured LLM_MODELS: {settings.llm_models_list}")
+            print(f"Key pool summary (counts only): {llm.get_pool_summary()}")
 
             for sc in scenarios:
                 t0 = time.perf_counter()

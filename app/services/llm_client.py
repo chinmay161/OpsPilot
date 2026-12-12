@@ -8,6 +8,8 @@ import inspect
 import json
 import logging
 import re
+import threading
+import time
 import types
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -15,6 +17,7 @@ from enum import Enum
 from typing import (
     Annotated,
     Any,
+    Callable,
     Literal,
     Optional,
     Type,
@@ -81,13 +84,155 @@ _CODE_FENCE_RE = re.compile(
     re.DOTALL,
 )
 
+_AUTH_STATUS_CODES = frozenset({401, 403})
+_AUTH_CLASS_NAMES = frozenset(
+    {"AuthenticationError", "InvalidAPIKey", "PermissionDeniedError"}
+)
+_AUTH_TEXT_MARKERS = (
+    "401",
+    "403",
+    "authenticationerror",
+    "invalid api key",
+    "invalid_api_key",
+    "api key not valid",
+    "incorrect api key",
+    "unauthorized",
+    "forbidden",
+)
+
+
+class _JsonValidationExhaustedError(ValueError):
+    """Internal marker indicating JSON schema validation failed after repair retry."""
+
+
+def _detect_provider(model: str) -> str:
+    """Map a LiteLLM model identifier to its provider key-pool name."""
+    lower = (model or "").strip().lower()
+    if lower.startswith(("gemini/", "google/")):
+        return "gemini"
+    if lower.startswith("groq/"):
+        return "groq"
+    if lower.startswith(("openai/", "gpt-")):
+        return "openai"
+    return "other"
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    """Return True for authentication/authorization failures that should rotate immediately."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code in _AUTH_STATUS_CODES:
+        return True
+    for cls in type(exc).__mro__:
+        if cls.__name__ in _AUTH_CLASS_NAMES:
+            return True
+    msg_lower = str(exc).lower()
+    return any(marker in msg_lower for marker in _AUTH_TEXT_MARKERS)
+
+
+class ProviderKeyPool:
+    """Thread-safe per-provider API key pool with round-robin cursor and cooldowns."""
+
+    def __init__(
+        self,
+        keys_by_provider: dict[str, list[str]],
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._keys: dict[str, list[str]] = {
+            provider: list(dict.fromkeys(k.strip() for k in keys if k and k.strip()))
+            for provider, keys in keys_by_provider.items()
+        }
+        self._cursors: dict[str, int] = {provider: 0 for provider in self._keys}
+        self._cooldown_until: dict[str, float] = {}
+
+    def iter_keys(self, provider: str) -> list[tuple[int, Optional[str]]]:
+        """Return ordered `(index, key)` candidates, healthy keys first then cooling keys."""
+        with self._lock:
+            keys = self._keys.get(provider, [])
+            if not keys:
+                return [(0, None)]
+
+            now = self._clock()
+            total = len(keys)
+            cursor = self._cursors.get(provider, 0) % total
+            ordered_indices = [(cursor + offset) % total for offset in range(total)]
+
+            healthy: list[tuple[int, Optional[str]]] = []
+            cooling: list[tuple[int, Optional[str]]] = []
+            for idx in ordered_indices:
+                cd_until = self._cooldown_until.get(f"{provider}:{idx}", 0.0)
+                if cd_until <= now:
+                    healthy.append((idx, keys[idx]))
+                else:
+                    cooling.append((idx, keys[idx]))
+            return [*healthy, *cooling]
+
+    def mark_success(self, provider: str, key_index: int) -> None:
+        """Pin cursor to the successful key and clear any prior cooldown."""
+        with self._lock:
+            keys = self._keys.get(provider, [])
+            if not keys:
+                return
+            self._cursors[provider] = key_index % len(keys)
+            self._cooldown_until.pop(f"{provider}:{key_index}", None)
+
+    def mark_failure(
+        self, provider: str, key_index: int, cooldown_seconds: float
+    ) -> None:
+        """Apply temporary cooldown to a failed key and advance the rotation cursor."""
+        with self._lock:
+            keys = self._keys.get(provider, [])
+            if not keys:
+                return
+            if cooldown_seconds > 0:
+                self._cooldown_until[f"{provider}:{key_index}"] = self._clock() + float(
+                    cooldown_seconds
+                )
+            self._cursors[provider] = (key_index + 1) % len(keys)
+
+    def get_summary(self) -> dict[str, int]:
+        """Return configured key counts per provider without exposing any secrets."""
+        with self._lock:
+            return {provider: len(keys) for provider, keys in self._keys.items()}
+
 
 class LLMClient:
-    """Wrapper over ``litellm.completion`` with ordered failover and mock mode."""
+    """Wrapper over ``litellm.completion`` with per-provider key pools, failover, and mock mode."""
 
-    def __init__(self, settings: Optional[Settings] = None) -> None:
+    def __init__(
+        self,
+        settings: Optional[Settings] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
         self.settings = settings or get_settings()
+        self.models: list[str] = self.settings.llm_models_list
+        keys_by_provider = {
+            provider: self.settings.get_provider_api_keys(provider)
+            for provider in ("gemini", "groq", "openai")
+        }
+        self.key_pool = ProviderKeyPool(
+            keys_by_provider, clock=clock or time.monotonic
+        )
+        self._all_secrets: list[str] = sorted(
+            {k for keys in keys_by_provider.values() for k in keys if k},
+            key=len,
+            reverse=True,
+        )
         self.last_model_used: Optional[str] = None
+        self.last_used_route: Optional[tuple[str, str]] = None
+
+    def get_pool_summary(self) -> dict[str, int]:
+        """Return key counts per provider (never exposes raw API keys)."""
+        return self.key_pool.get_summary()
+
+    def _sanitize_error_text(self, text: str) -> str:
+        """Redact any configured raw API keys from exception/log messages."""
+        sanitized = text
+        for secret in self._all_secrets:
+            if secret in sanitized:
+                sanitized = sanitized.replace(secret, "[REDACTED]")
+        return sanitized
 
     @staticmethod
     def _extract_content(response: Any) -> str:
@@ -329,36 +474,118 @@ class LLMClient:
         )
         return out
 
-    def complete_text(self, system_prompt: str, user_prompt: str) -> str:
-        """Generate a plain-text completion, failing over across configured models."""
-        if self.settings.LLM_MODE == "mock":
-            self.last_model_used = "mock"
-            return self._mock_complete_text(system_prompt, user_prompt)
-
-        models = self.settings.llm_models_list
+    def _call_with_failover(
+        self,
+        operation_name: str,
+        execute_on_route: Callable[[str, Optional[str], str], Any],
+    ) -> Any:
+        """Iterate models -> per-provider key pool with retry-then-rotate failover."""
+        models = self.models or self.settings.llm_models_list
         if not models:
             raise RuntimeError("No LLM models configured in LLM_MODELS")
+
+        model_failures: list[str] = []
+        for model in models:
+            provider = _detect_provider(model)
+            key_candidates = self.key_pool.iter_keys(provider)
+            key_failures: list[str] = []
+
+            for key_idx, api_key in key_candidates:
+                key_label = (
+                    f"{provider}#{key_idx + 1}" if api_key else f"{provider}#default"
+                )
+                max_attempts = (
+                    1 + max(0, int(self.settings.LLM_KEY_RETRIES))
+                    if api_key is not None
+                    else 1
+                )
+
+                for attempt in range(max_attempts):
+                    try:
+                        result = execute_on_route(model, api_key, key_label)
+                        self.key_pool.mark_success(provider, key_idx)
+                        self.last_model_used = model
+                        self.last_used_route = (model, key_label)
+                        logger.info(
+                            "LLM %s succeeded with model=%s key=%s (attempt %d)",
+                            operation_name,
+                            model,
+                            key_label,
+                            attempt + 1,
+                        )
+                        return result
+                    except _JsonValidationExhaustedError as exc:
+                        safe_msg = self._sanitize_error_text(str(exc))
+                        logger.warning(
+                            "LLM %s JSON validation exhausted on model=%s key=%s: %s",
+                            operation_name,
+                            model,
+                            key_label,
+                            safe_msg,
+                        )
+                        self.key_pool.mark_failure(
+                            provider,
+                            key_idx,
+                            float(self.settings.LLM_KEY_COOLDOWN_SECONDS),
+                        )
+                        key_failures.append(f"{key_label}: {safe_msg}")
+                        break
+                    except Exception as exc:
+                        auth_err = _is_auth_error(exc)
+                        safe_msg = self._sanitize_error_text(str(exc))
+                        logger.warning(
+                            "LLM %s failed on model=%s key=%s (attempt %d/%d, auth_error=%s): %s",
+                            operation_name,
+                            model,
+                            key_label,
+                            attempt + 1,
+                            max_attempts,
+                            auth_err,
+                            safe_msg,
+                        )
+                        if not auth_err and (attempt + 1) < max_attempts:
+                            delay = float(self.settings.LLM_RETRY_DELAY_SECONDS)
+                            if delay > 0:
+                                time.sleep(delay)
+                            continue
+
+                        base_cd = float(self.settings.LLM_KEY_COOLDOWN_SECONDS)
+                        cooldown = max(base_cd, 300.0) if auth_err else base_cd
+                        self.key_pool.mark_failure(provider, key_idx, cooldown)
+                        key_failures.append(f"{key_label}: {safe_msg}")
+                        break
+
+            summary_err = "; ".join(key_failures)
+            logger.warning(
+                "LLM %s exhausted all keys for model=%s (%s)",
+                operation_name,
+                model,
+                summary_err,
+            )
+            model_failures.append(f"{model}: {summary_err}")
+
+        raise RuntimeError(
+            f"All configured LLM models failed for {operation_name}: {'; '.join(model_failures)}"
+        )
+
+    def complete_text(self, system_prompt: str, user_prompt: str) -> str:
+        """Generate a plain-text completion, failing over across keys and configured models."""
+        if self.settings.LLM_MODE == "mock":
+            self.last_model_used = "mock"
+            self.last_used_route = ("mock", "mock#1")
+            return self._mock_complete_text(system_prompt, user_prompt)
 
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
 
-        errors: list[str] = []
-        for model in models:
-            try:
-                response = litellm.completion(model=model, messages=messages)
-                content = self._extract_content(response)
-                self.last_model_used = model
-                logger.info("LLM complete_text succeeded with model=%s", model)
-                return content
-            except Exception as exc:
-                logger.warning("LLM complete_text failed for model=%s: %s", model, exc)
-                errors.append(f"{model}: {exc}")
+        def _run(model: str, api_key: Optional[str], _key_label: str) -> str:
+            kwargs: dict[str, Any] = {"api_key": api_key} if api_key else {}
+            response = litellm.completion(model=model, messages=messages, **kwargs)
+            return self._extract_content(response)
 
-        raise RuntimeError(
-            f"All configured LLM models failed for complete_text: {'; '.join(errors)}"
-        )
+        return self._call_with_failover("complete_text", _run)
 
     def complete_json(
         self,
@@ -369,11 +596,8 @@ class LLMClient:
         """Generate structured JSON validated against ``response_model`` with failover."""
         if self.settings.LLM_MODE == "mock":
             self.last_model_used = "mock"
+            self.last_used_route = ("mock", "mock#1")
             return self._build_mock_model(user_prompt, response_model)
-
-        models = self.settings.llm_models_list
-        if not models:
-            raise RuntimeError("No LLM models configured in LLM_MODELS")
 
         schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False)
         augmented_system = (
@@ -382,29 +606,17 @@ class LLMClient:
             f"(no extra commentary):\n{schema_json}"
         ).strip()
 
-        errors: list[str] = []
-        for model in models:
+        def _run(model: str, api_key: Optional[str], key_label: str) -> T:
+            kwargs: dict[str, Any] = {"api_key": api_key} if api_key else {}
             attempt_messages: list[dict[str, str]] = [
                 {"role": "system", "content": augmented_system},
                 {"role": "user", "content": user_prompt},
             ]
 
             for attempt in range(2):
-                try:
-                    response = litellm.completion(
-                        model=model,
-                        messages=attempt_messages,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "LLM provider error on model=%s (attempt %d): %s",
-                        model,
-                        attempt + 1,
-                        exc,
-                    )
-                    errors.append(f"{model}: {exc}")
-                    break
-
+                response = litellm.completion(
+                    model=model, messages=attempt_messages, **kwargs
+                )
                 raw_content = ""
                 try:
                     raw_content = self._extract_content(response)
@@ -412,22 +624,15 @@ class LLMClient:
                     raw_obj = json.loads(cleaned)
                     if isinstance(raw_obj, dict):
                         normalized = self._normalize_json_payload(raw_obj, response_model)
-                        parsed = response_model.model_validate(normalized)
-                    else:
-                        parsed = response_model.model_validate(raw_obj)
-                    self.last_model_used = model
-                    logger.info(
-                        "LLM complete_json succeeded with model=%s (attempt %d)",
-                        model,
-                        attempt + 1,
-                    )
-                    return parsed
+                        return response_model.model_validate(normalized)
+                    return response_model.model_validate(raw_obj)
                 except (ValidationError, json.JSONDecodeError, ValueError) as exc:
                     logger.warning(
-                        "LLM JSON validation failed on model=%s (attempt %d): %s",
+                        "LLM JSON validation failed on model=%s key=%s (attempt %d): %s",
                         model,
+                        key_label,
                         attempt + 1,
-                        exc,
+                        self._sanitize_error_text(str(exc)),
                     )
                     if attempt == 0:
                         attempt_messages = [
@@ -442,11 +647,11 @@ class LLMClient:
                             },
                         ]
                         continue
-                    errors.append(f"{model}: {exc}")
+                    raise _JsonValidationExhaustedError(str(exc)) from exc
 
-        raise RuntimeError(
-            f"All configured LLM models failed for complete_json: {'; '.join(errors)}"
-        )
+            raise _JsonValidationExhaustedError("Exceeded JSON validation retries")
+
+        return self._call_with_failover("complete_json", _run)
 
     def _build_mock_model(self, user_prompt: str, response_model: Type[T]) -> T:
         """Return a deterministic valid instance of ``response_model`` without network calls."""
