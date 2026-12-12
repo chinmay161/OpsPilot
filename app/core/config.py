@@ -28,8 +28,11 @@ class Settings(BaseSettings):
     KIPPS_CRM_SYNC_WEBHOOK_URL: str = ""
     KIPPS_FOLLOWUP_WEBHOOK_URL: str = ""
     KIPPS_VOICE_WEBHOOK_URL: str = ""
+    KIPPS_HANDOFF_WEBHOOK_URL: str = ""
     KIPPS_VOICE_ENABLED: bool = False
     KIPPS_MAX_DAILY_LIVE_CALLS: int = 50
+    OPSPILOT_API_KEY: str = ""
+    CORS_ORIGINS: str = "*"
     LLM_MODE: Literal["mock", "live"] = "mock"
     LLM_MODELS: str = "gemini/gemini-2.5-flash,openai/gpt-4o-mini"
     GEMINI_API_KEY: str = ""
@@ -43,6 +46,15 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @property
+    def opspilot_api_key(self) -> str:
+        return self.OPSPILOT_API_KEY.strip()
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        origins = [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        return origins or ["*"]
 
     @property
     def llm_models_list(self) -> list[str]:

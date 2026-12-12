@@ -17,11 +17,15 @@ services:
         value: "false"
       - key: KIPPS_MAX_DAILY_LIVE_CALLS
         value: "50"
+      - key: CORS_ORIGINS
+        value: "*"
       - key: LLM_MODELS
         value: gemini/gemini-2.5-flash,openai/gpt-4o-mini
       - key: KIPPS_API_BASE_URL
         value: https://api.kipps.ai
       - key: DATABASE_URL
+        sync: false
+      - key: OPSPILOT_API_KEY
         sync: false
       - key: KIPPS_API_KEY
         sync: false
@@ -30,6 +34,8 @@ services:
       - key: KIPPS_FOLLOWUP_WEBHOOK_URL
         sync: false
       - key: KIPPS_VOICE_WEBHOOK_URL
+        sync: false
+      - key: KIPPS_HANDOFF_WEBHOOK_URL
         sync: false
       - key: GEMINI_API_KEY
         sync: false
