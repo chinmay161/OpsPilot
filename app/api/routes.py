@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, Optional, Union
 from uuid import uuid4
@@ -13,12 +14,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.db.models import ContactMirror, Conversation
+from app.db.models import ContactMirror, Conversation, FollowUp
 from app.db.session import get_db, normalize_phone
 from app.graph.workflow import _to_json_safe, get_workflow_mermaid, run_opspilot_turn
 from app.integrations.kipps_client import get_kipps_client
 from app.models.schemas import InboundMessageEvent, KippsContact, LeadStage
 from app.services.business_actions import BusinessActionsService
+from app.services.followup_service import FollowUpService, _serialize_followup
 
 router = APIRouter(prefix="/api/v1")
 
@@ -328,3 +330,148 @@ def get_conversation_by_phone(
         "escalated": escalated,
         "updated_at": updated_at,
     }
+
+
+class FastForwardRequest(BaseModel):
+    steps: int = Field(default=1, ge=1, le=10)
+
+
+class RunDueFollowupsRequest(BaseModel):
+    now: Optional[datetime] = None
+
+
+@router.get("/followups")
+def list_followups(
+    phone: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return scheduled follow-up queue ordered by scheduled_for."""
+    stmt = select(FollowUp)
+    if phone:
+        try:
+            norm_phone = normalize_phone(phone)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        stmt = stmt.where(FollowUp.phone == norm_phone)
+    if status:
+        stmt = stmt.where(FollowUp.status == status.strip().upper())
+
+    rows = list(
+        db.scalars(stmt.order_by(FollowUp.scheduled_for.asc(), FollowUp.step_number.asc()))
+    )
+    items = [_serialize_followup(row) for row in rows]
+    return {"followups": items, "count": len(items)}
+
+
+@router.post("/followups/run-due")
+def run_due_followups(
+    payload: Optional[RunDueFollowupsRequest] = Body(default=None),
+    now: Optional[datetime] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Execute all PENDING follow-ups whose scheduled_for <= now."""
+    effective_now = payload.now if (payload is not None and payload.now is not None) else now
+    settings = get_settings()
+    kipps_client = get_kipps_client(db, settings=settings)
+    svc = FollowUpService(db=db, kipps_client=kipps_client)
+    receipts = svc.run_due_followups(now=effective_now)
+    return {"executed": _to_json_safe(receipts), "count": len(receipts)}
+
+
+@router.post("/demo/fast-forward/{phone}")
+def demo_fast_forward(
+    phone: str,
+    steps: Optional[int] = Query(default=None, ge=1, le=10),
+    payload: Optional[FastForwardRequest] = Body(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Demo clock accelerator: execute the next pending follow-up step(s) for a phone."""
+    try:
+        norm_phone = normalize_phone(phone)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    effective_steps = steps if steps is not None else (payload.steps if payload is not None else 1)
+    settings = get_settings()
+    kipps_client = get_kipps_client(db, settings=settings)
+    svc = FollowUpService(db=db, kipps_client=kipps_client)
+
+    receipts = svc.fast_forward_next(norm_phone, steps=effective_steps)
+    updated_contact = kipps_client.get_contact_by_phone(norm_phone)
+    conv = db.scalar(
+        select(Conversation)
+        .where(Conversation.phone == norm_phone)
+        .order_by(Conversation.updated_at.desc())
+    )
+    return {
+        "phone": norm_phone,
+        "executed": _to_json_safe(receipts),
+        "count": len(receipts),
+        "contact": updated_contact.model_dump(mode="json") if updated_contact else None,
+        "escalated": bool(conv.escalated) if conv is not None else False,
+    }
+
+
+@router.post("/webhooks/kipps/voice-outcome")
+def kipps_voice_outcome_webhook(
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Handle Kipps Voice Agent post-call outcome webhooks."""
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    contact_obj = payload.get("contact") if isinstance(payload.get("contact"), dict) else {}
+
+    phone = _first_non_empty(
+        payload.get("phone"),
+        payload.get("to"),
+        payload.get("contact_phone"),
+        payload.get("from"),
+        payload.get("customer_phone"),
+        contact_obj.get("phone"),
+        data.get("phone"),
+        data.get("to"),
+        data.get("contact_phone"),
+    )
+    if not phone:
+        raise HTTPException(status_code=422, detail="Missing customer phone in voice-outcome payload")
+
+    outcome = _first_non_empty(
+        payload.get("outcome"),
+        payload.get("call_status"),
+        payload.get("status"),
+        data.get("outcome"),
+        data.get("call_status"),
+        data.get("status"),
+    )
+    if not outcome:
+        raise HTTPException(status_code=422, detail="Missing outcome in voice-outcome payload")
+
+    transcript = _first_non_empty(
+        payload.get("transcript"),
+        payload.get("summary"),
+        payload.get("call_summary"),
+        data.get("transcript"),
+        data.get("summary"),
+    )
+    call_id = _first_non_empty(
+        payload.get("call_id"),
+        payload.get("id"),
+        payload.get("sid"),
+        data.get("call_id"),
+        data.get("id"),
+    )
+
+    settings = get_settings()
+    kipps_client = get_kipps_client(db, settings=settings)
+    svc = FollowUpService(db=db, kipps_client=kipps_client)
+    try:
+        result = svc.handle_voice_outcome(
+            phone=phone,
+            outcome=outcome,
+            transcript=transcript,
+            call_id=call_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _to_json_safe(result)
