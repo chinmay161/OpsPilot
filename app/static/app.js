@@ -149,14 +149,14 @@ function renderHeaderAndKpis(overview) {
   document.getElementById("business-meta").textContent = `${business.industry} • ${business.city} • Currency: ${business.currency}`;
 
   const kippsPill = document.getElementById("kipps-mode-pill");
-  kippsPill.textContent = `KIPPS: ${String(system.kipps_mode || "mock").toUpperCase()}`;
+  kippsPill.textContent = system.kipps_mode === "live" ? "Kipps Live" : "Sandbox Mode";
   kippsPill.className = `pill ${system.kipps_mode === "live" ? "pill-emerald" : "pill-neutral"}`;
 
   const llmPill = document.getElementById("llm-mode-pill");
-  llmPill.textContent = `LLM: ${String(system.llm_mode || "mock").toUpperCase()}`;
+  llmPill.textContent = "AI Ready";
   llmPill.className = `pill ${system.llm_mode === "live" ? "pill-indigo" : "pill-neutral"}`;
 
-  document.getElementById("credits-pill").textContent = `Credits: ${system.kipps_live_calls_today} / ${system.kipps_daily_cap} today`;
+  document.getElementById("credits-pill").textContent = `Live Quota: ${system.kipps_live_calls_today} / ${system.kipps_daily_cap}`;
 
   document.getElementById("kpi-total-leads").textContent = kpis.total_leads;
   document.getElementById("kpi-qualified-leads").textContent = kpis.qualified_leads;
@@ -372,6 +372,18 @@ function renderInspector(detail) {
         <div class="escalation-actions">
           <button id="btn-resolve-neg" class="btn btn-amber btn-sm" type="button">Approve (Negotiation)</button>
           <button id="btn-resolve-won" class="btn btn-emerald btn-sm" type="button">Mark Won</button>
+          <button id="btn-resolve-lost" class="btn btn-rose btn-sm" type="button">Mark Lost</button>
+        </div>
+      </div>
+    `
+    : (detail.stage !== "WON" && detail.stage !== "LOST")
+    ? `
+      <div class="sub-card" style="margin-top:10px;">
+        <div style="font-size:11.5px;font-weight:700;color:var(--subtle);text-transform:uppercase;margin-bottom:6px;">Owner Stage Controls</div>
+        <input id="resolve-note-input" type="text" value="Confirmed by owner" placeholder="Enter stage update note..." />
+        <div class="escalation-actions">
+          <button id="btn-resolve-won" class="btn btn-emerald btn-sm" type="button">Mark Won</button>
+          <button id="btn-resolve-lost" class="btn btn-rose btn-sm" type="button">Mark Lost</button>
         </div>
       </div>
     `
@@ -379,17 +391,28 @@ function renderInspector(detail) {
 
   const quotesHtml = (detail.quotations || []).length
     ? detail.quotations
-        .map(
-          (q) => `
+        .map((q) => {
+          const itemMeta = Array.isArray(q.items) && q.items.length ? q.items[0] : {};
+          const stockLine =
+            itemMeta.in_stock === false
+              ? `<div class="muted" style="color:var(--amber);">Partial stock: ${itemMeta.available_stock ?? 0} in stock, ${itemMeta.backorder_qty ?? 0} backorder (Dispatch: ${itemMeta.estimated_dispatch_days ?? 7}d)</div>`
+              : itemMeta.in_stock === true
+              ? `<div class="muted">In stock • Est. dispatch: ${itemMeta.estimated_dispatch_days ?? 2}d</div>`
+              : "";
+          return `
           <div class="sub-card tabular">
-            <div style="display:flex;justify-content:space-between;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <strong>${escapeHtml(q.quote_id)}</strong>
               <span class="badge ${q.status === "PENDING_APPROVAL" ? "badge-rose" : "badge-emerald"}">${escapeHtml(q.status)}</span>
             </div>
             <div class="muted">Subtotal: ${formatInr(q.subtotal_inr)} • Discount: ${q.discount_pct}% • 18% GST: ${formatInr(q.gst_inr)}</div>
-            <div><strong>Grand Total: ${formatInr(q.total_inr)}</strong></div>
-          </div>`
-        )
+            ${stockLine}
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;">
+              <strong>Grand Total: ${formatInr(q.total_inr)}</strong>
+              <button class="btn btn-outline btn-sm" data-pdf-quote="${escapeHtml(q.quote_id)}" type="button">Download GST PDF</button>
+            </div>
+          </div>`;
+        })
         .join("")
     : `<div class="muted">No quotations generated.</div>`;
 
@@ -409,10 +432,26 @@ function renderInspector(detail) {
     ? detail.messages
         .map((m) => {
           const role = m.role || "user";
-          const cls = role === "assistant" ? "chat-assistant" : role === "system" ? "chat-system" : "chat-user";
+          const isOwnerNotify = m.author === "owner_resolution";
+          const cls =
+            role === "assistant"
+              ? `chat-assistant${isOwnerNotify ? " chat-owner-msg" : ""}`
+              : role === "system"
+              ? "chat-system"
+              : "chat-user";
+          const roleLabel = isOwnerNotify
+            ? "Owner Update"
+            : role === "assistant"
+            ? "OpsPilot"
+            : role === "system"
+            ? "Audit Log"
+            : "Customer";
           return `
             <div class="chat-bubble ${cls}">
-              <div style="font-size:10.5px;font-weight:700;text-transform:uppercase;color:var(--subtle);">${escapeHtml(role)}</div>
+              <div class="chat-meta">
+                <span>${escapeHtml(roleLabel)}</span>
+                ${m.timestamp ? `<span>${escapeHtml(formatTime(m.timestamp))}</span>` : ""}
+              </div>
               <div>${escapeHtml(m.text)}</div>
             </div>`;
         })
@@ -483,17 +522,48 @@ function renderInspector(detail) {
     </div>
   `;
 
-  if (detail.escalated) {
-    document.getElementById("btn-resolve-neg")?.addEventListener("click", () =>
-      resolveLeadEscalation(detail.phone, "NEGOTIATION")
-    );
-    document.getElementById("btn-resolve-won")?.addEventListener("click", () =>
-      resolveLeadEscalation(detail.phone, "WON")
-    );
-  }
+  document.getElementById("btn-resolve-neg")?.addEventListener("click", () =>
+    resolveLeadEscalation(detail.phone, "NEGOTIATION")
+  );
+  document.getElementById("btn-resolve-won")?.addEventListener("click", () =>
+    resolveLeadEscalation(detail.phone, "WON")
+  );
+  document.getElementById("btn-resolve-lost")?.addEventListener("click", () =>
+    resolveLeadEscalation(detail.phone, "LOST")
+  );
+  contentEl.querySelectorAll("[data-pdf-quote]").forEach((btn) => {
+    btn.addEventListener("click", () => downloadQuotationPdf(btn.dataset.pdfQuote));
+  });
   document.getElementById("btn-inspector-ff")?.addEventListener("click", () =>
     runFastForward(detail.phone)
   );
+}
+
+async function downloadQuotationPdf(quoteId) {
+  if (!quoteId) return;
+  try {
+    const headers = new Headers();
+    const key = getApiKey();
+    if (key) {
+      headers.set("X-OpsPilot-Key", key);
+    }
+    const resp = await fetch(`/api/v1/quotations/${encodeURIComponent(quoteId)}/pdf`, {
+      headers,
+    });
+    if (resp.status === 401) {
+      openApiKeyModal();
+      throw new Error("API key required or invalid (HTTP 401)");
+    }
+    if (!resp.ok) {
+      throw new Error(`Failed to download PDF (${resp.status})`);
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    window.open(url, "_blank", "noopener");
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
 }
 
 async function renderMermaidDiagram() {
@@ -753,6 +823,7 @@ function wireEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  switchTab("pipeline");
   wireEvents();
   refreshDashboard();
 });

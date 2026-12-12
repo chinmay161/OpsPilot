@@ -1,30 +1,31 @@
-# OpsPilot — Autonomous AI Operations Manager
+# OpsPilot — Stateful LangGraph AI Operations Engine
 
-**OpsPilot** is an **Autonomous AI Operations Manager, not a chatbot** — built on FastAPI, a 10-node stateful LangGraph workflow, LiteLLM multi-provider failover, and Kipps.AI. It qualifies inbound WhatsApp leads in English, Hindi, and Marathi, executes deterministic INR business actions (inventory lookup, GST quotations, appointments, orders, UPI links), syncs Kipps CRM stages/tags, runs multi-step WhatsApp → Voice fallback campaigns, and escalates policy exceptions to human owners with structured English briefs.
+**OpsPilot** is a stateful **LangGraph AI Operations Engine** built for **Apex Furniture Studio** (B2B Commercial Furniture Wholesale, Pune) on FastAPI, LiteLLM multi-provider failover, and Kipps.AI. It pairs LLM intent classification and multilingual WhatsApp NLU (`en`, `hi`, `mr`) with **deterministic Python guardrails** for INR pricing, 18% GST math, stock availability checks, slot collision checks, discount approval caps, and non-regressive CRM stage transitions.
 
 ---
 
 ## End-to-End Architecture
 
 ```text
-Customer (WhatsApp: EN / HI / MR)
+Customer (WhatsApp: EN / HI / MR) or Owner (APPROVE / WON / LOST commands)
         │
         ▼
 Kipps.AI WhatsApp Agent (BYOK)
-  │  └─ Calls API Function: POST /api/v1/ops/process
+  │  └─ Calls API Function: POST /api/v1/ops/process (or POST /api/v1/webhooks/kipps)
   ▼
-FastAPI + 10-Node LangGraph Engine (OpsPilot)
+FastAPI + 10-Node Stateful LangGraph Engine (OpsPilot, per-phone lock)
   ├─ 1. Idempotency + Cancel Pending Follow-ups (Postgres / SQLite)
-  ├─ 2. LLM Call 1 (LiteLLM Failover): Language, Intent, Entities, Score
-  ├─ 3. Deterministic Business Actions: Inventory, GST Quote, Booking, Order, UPI
-  ├─ 4. Deterministic CRM + Policy Guardrails (<=10% discount, >=0.70 confidence)
-  ├─ 5. Escalation Handoff OR 4-Step Follow-up Sequence (24h WA -> 48h WA -> 72h Voice -> 76h Owner)
-  └─ 6. LLM Call 2: Grounded WhatsApp Reply in Customer Language + English Owner Summary
+  ├─ 2. LLM Call 1 (LiteLLM Failover + Timeout): Language, Intent(s), Entities, Score
+  ├─ 3. Deterministic Business Actions: Inventory, Stock-Aware GST Quote + PDF, Slot-Safe Booking, Orders, UPI Links
+  ├─ 4. Deterministic CRM + Policy Guardrails (<=10% discount, >=0.70 confidence, no customer self-WON)
+  ├─ 5. Escalation Handoff OR 4-Step Follow-up Sequence (24h/12h WA Template -> 48h WA Template -> 72h Voice -> 76h Owner)
+  └─ 6. LLM Call 2 (with Multi-Turn History): Grounded WhatsApp Reply + Deterministic English Owner Summary
         │
         ├──► Returns reply_text + kipps_agent_directives (tags, human assign, owner brief)
         ├──► Kipps CRM Sync Webhook (1 consolidated sync per turn)
-        ├──► Kipps Outbound Follow-up / Voice Fallback Webhooks
-        └──► OpsPilot SaaS Dashboard (GET /) for Live Pipeline, Trace & Owner Resolution
+        ├──► Kipps Outbound Follow-up (24h window template metadata) / Voice Fallback Webhooks
+        ├──► B2B GST PDF Quotation Endpoint (GET /api/v1/quotations/{quote_id}/pdf)
+        └──► OpsPilot Operations Dashboard (GET /) for Pipeline, Outbox, Follow-ups & Owner Resolution
 ```
 
 ### 10-Node LangGraph Workflow
@@ -49,43 +50,38 @@ flowchart TD
 
 ---
 
-## Judging Criteria Alignment
+## Core Capabilities
 
-| Criterion | Implementation in OpsPilot |
+| Capability | Implementation in OpsPilot |
 | --- | --- |
-| **Kipps Contacts** | `app/integrations/kipps_client.py` (`MockKippsClient`, `LiveKippsClient`, `ContactMirror` table) |
-| **WhatsApp AI Agent** | `POST /api/v1/ops/process` + `POST /api/v1/webhooks/kipps` returning `reply_text` & `kipps_agent_directives` |
-| **Min 3 Automated Steps** | 10-node LangGraph (`receive_message` → `load_contact` → `analyze_and_qualify` → `execute_business_action` → `crm_update` → `schedule_followups` / `handle_escalation` → `generate_summary` → `compose_reply` → `persist_and_send`) |
-| **AI Action (Real Operations)** | `app/services/business_actions.py` (`lookup_inventory`, `generate_quotation` w/ 18% GST, `book_appointment`, `lookup_order`, `generate_payment_link`) |
-| **Automated Follow-ups** | `app/services/followup_service.py` (4-step sequence: +24h/+12h WhatsApp, +48h WhatsApp, +72h Voice, +76h Owner Alert + auto-cancel on reply/escalation) |
-| **CRM Stage Change** | Non-regressive `LeadStage` state machine (`NEW_LEAD` → `QUALIFIED` → `QUOTATION_SENT` → `NEGOTIATION` → `WON`) + semantic tags |
-| **Workflow Depth & Decision Logic** | Deterministic post-LLM guardrails (`confidence < 0.70`, `discount_pct > 10%`, high-value `>= ₹1,00,000`, explicit human requests) |
-| **Human Handoff** | `handle_escalation` → `kipps_client.handoff_to_human` + `kipps_agent_directives.should_assign_human=True` + Dashboard Owner Resolution (`POST /api/v1/conversations/{phone}/resolve`) |
-| **Feasibility & Horizontal Reusability** | Swappable `config/business_config.json` drives catalogue, thresholds, slots, and seeded orders with zero code changes |
-| **Originality & UX** | Built-in SaaS Operations Dashboard (`app/static/`) with Kanban pipeline, Follow-up Fast-Forwarder, Live Simulator, and LangGraph Trace |
-| **Indian Language Bonus** | Native **English (`en`)**, **Hindi (`hi`)**, and **Marathi (`mr`)** replies with `Lang:EN/HI/MR` CRM tags and English `ConversationSummary` |
-| **Voice Agent Bonus** | Step 3 Voice Fallback trigger (`trigger_voice_call`) + `POST /api/v1/webhooks/kipps/voice-outcome` (`success` vs `missed_call` handling) |
+| **Kipps Contacts & Persistent Outbox** | `app/integrations/kipps_client.py` (`MockKippsClient` backed by `kipps_outbox` + `contacts_mirror`, `LiveKippsClient` via Kipps Webhook Triggers) |
+| **WhatsApp AI Agent & Owner Commands** | `POST /api/v1/ops/process` + `POST /api/v1/webhooks/kipps` supporting `OWNER_PHONE` commands (`APPROVE <phone>`, `WON <phone>`, `LOST <phone>`) |
+| **10-Node Stateful LangGraph** | `receive_message` → `load_contact` → `analyze_and_qualify` → `execute_business_action` (primary + secondary intent) → `crm_update` → `schedule_followups` / `handle_escalation` → `generate_summary` → `compose_reply` → `persist_and_send` |
+| **Deterministic Business Operations** | `app/services/business_actions.py` (`lookup_inventory`, stock-aware `generate_quotation` w/ 18% GST, slot-collision-safe `book_appointment`, `lookup_order` on seeded orders, `generate_payment_link`) |
+| **B2B GST PDF Quotations** | `app/services/pdf_service.py` + `GET /api/v1/quotations/{quote_id}/pdf` generating pure-Python `fpdf2` quotes with CGST 9% + SGST 9% breakdown & dispatch timeline |
+| **24h Template-Aware Follow-ups** | `app/services/followup_service.py` schedules 4-step DB queue (+24h/+12h WA with `requires_template=True` & `template_name` metadata for Kipps Workflow Campaigns, +48h WA template, +72h Voice, +76h Owner Alert) and records honest `SENT` / `SKIPPED` / `FAILED` statuses |
+| **CRM Stage & Trust Guardrails** | `LeadStage` state machine (`NEW_LEAD` → `QUALIFIED` → `QUOTATION_SENT` → `NEGOTIATION` → `WON`/`LOST`). Customers cannot self-declare `WON`—payment claims escalate with `Payment Claimed - Verify` until resolved by the owner |
+| **Human-in-the-Loop Resolution** | Dashboard **Approve / Mark Won / Mark Lost** controls or WhatsApp `OWNER_PHONE` commands call `resolve_escalation`, notify the customer via WhatsApp, and cancel pending follow-ups on `WON`/`LOST` |
+| **Multilingual Customer / English Ops** | Customer replies in **English (`en`)**, **Hindi (`hi`)**, and **Marathi (`mr`)** with `Lang:EN/HI/MR` tags; deterministic English `ConversationSummary` for the owner |
+| **Voice Fallback & Outcome Webhook** | Step 3 Voice Fallback trigger (`trigger_voice_call`) + `POST /api/v1/webhooks/kipps/voice-outcome` (`success` vs `missed_call` handling) |
 
 ---
 
-## Industry-Agnostic Configuration
+## Vertical Scope & Configurability
 
-OpsPilot separates business domain data from orchestration logic. Everything specific to **Apex Furniture Studio (Pune)** lives in [`config/business_config.json`](config/business_config.json):
-- `catalogue`: SKUs, INR unit prices, stock quantities, bulk thresholds, and lead times
-- `max_auto_discount_pct` (`10`), `high_value_threshold_inr` (`100000`), `confidence_escalation_threshold` (`0.70`)
-- `appointment_slots` and `sample_orders`
+OpsPilot is built specifically around **Apex Furniture Studio** (B2B wholesale furniture, INR pricing, 18% GST, showroom slots, and furniture entity/synonym matching). Catalogue SKUs, unit prices, stock quantities, bulk thresholds, appointment slots, seeded sample orders, and policy thresholds (`max_auto_discount_pct=10`, `high_value_threshold_inr=100000`, `confidence_escalation_threshold=0.70`) are externalized in [`config/business_config.json`](config/business_config.json) via `BUSINESS_CONFIG_PATH`.
 
-Point `BUSINESS_CONFIG_PATH` at any other SMB JSON file (e.g., medical clinic, industrial equipment supplier, auto dealership) to deploy OpsPilot for a new vertical immediately.
+Adapting the catalogue or thresholds for another B2B furniture or wholesale SKU list is a JSON configuration change; adapting to non-catalogue verticals (e.g., healthcare clinics or custom ERP/payment gateways) requires updating `BusinessActionsService`, mock entity keywords, and GST/payment adapters.
 
 ---
 
-## Credit-Safety & Reliability Engineering
+## Reliability & Credit-Safety Controls
 
-- **Single-Sync Credit Optimization:** `load_contact` and initial `upsert_contact` in `crm_update` pass `sync_remote=False`, consolidating each LangGraph turn into **at most 1** remote Kipps CRM webhook POST (`update_stage_and_tags`).
-- **Hard Daily Credit Cap:** Every live Kipps webhook logs to `kipps_usage_log` and enforces `KIPPS_MAX_DAILY_LIVE_CALLS` (`CreditLimitExceededError`) before sending HTTP traffic.
-- **Webhook Idempotency:** `processed_messages` prevents duplicate webhook retries from re-executing actions or sending duplicate WhatsApp replies.
-- **Exact INR Decimal Math:** `BusinessActionsService` computes discounts, taxable totals, and 18% GST with `Decimal` (`ROUND_HALF_UP`).
-- **Resilient LiteLLM Failover:** `LLMClient` falls back across `LLM_MODELS` (e.g. Gemini → OpenAI), extracts JSON from markdown fences/prose, coerces provider formatting quirks (`₹1,50,000`, `"Bulk Purchase"`, `94` → `0.94`), and retries invalid JSON once.
+- **Per-Phone Turn Lock:** `run_opspilot_turn` serializes concurrent messages for the same normalized phone number via a thread-safe lock registry.
+- **Single-Sync Credit Optimization:** `load_contact` and initial `upsert_contact` pass `sync_remote=False`, keeping each LangGraph turn to **at most 1** remote Kipps CRM webhook POST (`update_stage_and_tags`).
+- **Hard Daily Credit Cap:** Live Kipps calls log to `kipps_usage_log` and enforce `KIPPS_MAX_DAILY_LIVE_CALLS` (`CreditLimitExceededError`).
+- **Webhook Idempotency:** `processed_messages` prevents duplicate `/ops/process` and `/webhooks/kipps` retries from re-executing actions.
+- **Resilient LiteLLM Failover & Timeout:** `LLMClient` enforces `LLM_TIMEOUT_SECONDS` (default `15s`), rotates across provider key pools and `LLM_MODELS`, coerces malformed provider output (`"25"`, `"18%"`, `"₹1,50,000"`), and retries invalid JSON once.
 
 ---
 
@@ -116,4 +112,4 @@ python scripts/smoke_test_live_llm.py
 
 ### Additional Guides
 - **Kipps.AI & Render Deployment Playbook:** [`docs/kipps_setup_guide.md`](docs/kipps_setup_guide.md)
-- **3-Minute Hackathon Demo Script:** [`docs/demo_script.md`](docs/demo_script.md)
+- **3-Minute Demo Script:** [`docs/demo_script.md`](docs/demo_script.md)

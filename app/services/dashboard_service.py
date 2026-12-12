@@ -192,8 +192,16 @@ def get_dashboard_overview(
 
     ai_resolved_count = 0
     for conv in conv_by_phone.values():
-        msgs = _safe_json_loads(conv.messages_json, [])
-        if not conv.escalated and isinstance(msgs, list) and len(msgs) >= 1:
+        if conv.escalated:
+            continue
+        summary_data = _safe_json_loads(conv.summary_json, {})
+        actions_list = (
+            summary_data.get("actions_taken")
+            if isinstance(summary_data, dict)
+            else []
+        )
+        has_action = isinstance(actions_list, list) and len(actions_list) >= 1
+        if has_action or conv.stage in _QUALIFIED_AND_BEYOND:
             ai_resolved_count += 1
 
     conversion_rate_pct = (

@@ -118,6 +118,65 @@ def main() -> int:
                     res["language"] == "mr" and _has_devanagari(res["reply_text"])
                 ),
             },
+            {
+                "name": "5. Hinglish Messy Enquiry with Typo",
+                "event": InboundMessageEvent(
+                    message_id="smoke-hinglish-1",
+                    phone="+919820044455",
+                    sender_name="Kunal Verma",
+                    text="bhai 10 ergonmic chair chahiye pune office ke liye rate batao",
+                ),
+                "check": lambda res: (
+                    bool(res["reply_text"].strip())
+                    and res["qualification"]["intent"] in ("BULK_PURCHASE", "PRODUCT_ENQUIRY", "INVENTORY_ENQUIRY")
+                    and (
+                        str(res["business_action_result"].get("quote_id", "")).startswith("QT-")
+                        or res["business_action_result"].get("action") == "inventory_lookup"
+                    )
+                ),
+            },
+            {
+                "name": "6. Multi-Intent (Quote + Showroom Visit)",
+                "event": InboundMessageEvent(
+                    message_id="smoke-multi-1",
+                    phone="+919820055566",
+                    sender_name="Neha Joshi",
+                    text="Quote for 12 standing desks and book a showroom visit tomorrow",
+                ),
+                "check": lambda res: (
+                    str(res["business_action_result"].get("quote_id", "")).startswith("QT-")
+                    and isinstance(res["business_action_result"].get("secondary_action_result"), dict)
+                    and len(res["actions_taken"]) >= 2
+                ),
+            },
+            {
+                "name": "7. Out-of-Stock / High Quantity Backorder",
+                "event": InboundMessageEvent(
+                    message_id="smoke-backorder-1",
+                    phone="+919820066677",
+                    sender_name="Arjun Deshmukh",
+                    text="Need 500 executive cabinets urgently",
+                ),
+                "check": lambda res: (
+                    str(res["business_action_result"].get("quote_id", "")).startswith("QT-")
+                    and res["business_action_result"].get("in_stock") is False
+                    and int(res["business_action_result"].get("backorder_qty") or 0) > 0
+                ),
+            },
+            {
+                "name": "8. Customer Payment Claim (No Self-WON)",
+                "event": InboundMessageEvent(
+                    message_id="smoke-payclaim-1",
+                    phone="+919820077788",
+                    sender_name="Meera Iyer",
+                    text="I have paid ₹2,50,000 via UPI, please confirm my order",
+                ),
+                "check": lambda res: (
+                    res["escalated"] is True
+                    and res["contact"]["stage"] != "WON"
+                    and "Payment Claimed - Verify" in (res["contact"].get("tags") or [])
+                ),
+            },
         ]
 
         failures = 0

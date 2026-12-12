@@ -233,6 +233,11 @@ code {
   color: #ffffff;
 }
 
+.btn-rose {
+  background: var(--rose);
+  color: #ffffff;
+}
+
 .btn-sm {
   padding: 4px 9px;
   font-size: 11.5px;
@@ -733,28 +738,55 @@ textarea:focus {
 .chat-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .chat-bubble {
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 8px 11px;
+  border-radius: 12px;
   font-size: 12.5px;
   border: 1px solid var(--border);
+  max-width: 88%;
+  word-break: break-word;
+}
+
+.chat-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--subtle);
+  margin-bottom: 3px;
 }
 
 .chat-user {
-  background: var(--surface-muted);
+  align-self: flex-start;
+  background: #ffffff;
+  border-color: var(--border);
+  border-bottom-left-radius: 3px;
 }
 
 .chat-assistant {
+  align-self: flex-end;
   background: var(--accent-soft);
   border-color: #c7d2fe;
+  border-bottom-right-radius: 3px;
+}
+
+.chat-assistant.chat-owner-msg {
+  background: var(--emerald-soft);
+  border-color: #a7f3d0;
 }
 
 .chat-system {
+  align-self: center;
+  max-width: 96%;
   background: var(--amber-soft);
   border-color: #fde68a;
+  font-size: 11.5px;
+  text-align: center;
 }
 
 .trace-row {
