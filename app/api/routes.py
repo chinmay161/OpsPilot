@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional, Union
@@ -14,11 +15,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings, load_business_config
-from app.db.models import Appointment, ContactMirror, Conversation, FollowUp, Quotation
+from app.core.config import Settings, get_settings, load_business_config
+from app.db.models import Appointment, ContactMirror, Conversation, FollowUp, ProcessedMessage, Quotation
 from app.db.session import get_db, normalize_phone
 from app.graph.workflow import _to_json_safe, get_workflow_mermaid, run_opspilot_turn
-from app.integrations.kipps_client import get_kipps_client, get_today_live_call_count
+from app.integrations.kipps_client import KippsClient, get_kipps_client, get_today_live_call_count
 from app.models.schemas import InboundMessageEvent, KippsContact, LeadStage
 from app.services.business_actions import BusinessActionsService
 from app.services.dashboard_service import (
@@ -165,6 +166,99 @@ def _extract_kipps_webhook_event(payload: dict[str, Any]) -> InboundMessageEvent
     )
 
 
+_OWNER_CMD_RE = re.compile(
+    r"^\s*(APPROVE|WON|LOST)\s+(\S+)(?:\s+(.*))?$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_OWNER_CMD_STAGE: dict[str, LeadStage] = {
+    "APPROVE": LeadStage.NEGOTIATION,
+    "WON": LeadStage.WON,
+    "LOST": LeadStage.LOST,
+}
+
+
+def _try_handle_owner_command(
+    db: Session,
+    event: InboundMessageEvent,
+    send_via_kipps: bool,
+    kipps_client: KippsClient,
+    settings: Settings,
+) -> Optional[dict[str, Any]]:
+    """Intercept APPROVE/WON/LOST commands sent from configured OWNER_PHONE."""
+    owner_raw = (settings.OWNER_PHONE or "").strip()
+    if not owner_raw:
+        return None
+    try:
+        owner_norm = normalize_phone(owner_raw)
+        sender_norm = normalize_phone(event.phone)
+    except ValueError:
+        return None
+    if sender_norm != owner_norm:
+        return None
+
+    match = _OWNER_CMD_RE.match(event.text or "")
+    if not match:
+        return None
+
+    cmd = match.group(1).upper()
+    target_raw = match.group(2).strip()
+    note = (match.group(3) or "").strip() or f"Owner WhatsApp command: {cmd}"
+    target_stage = _OWNER_CMD_STAGE[cmd]
+
+    if db.get(ProcessedMessage, event.message_id) is not None:
+        return {
+            "owner_command": True,
+            "command": cmd,
+            "duplicate_ignored": True,
+            "reply_text": "",
+        }
+
+    try:
+        res = resolve_escalation(
+            db=db,
+            kipps_client=kipps_client,
+            phone=target_raw,
+            resolution_note=note,
+            next_stage=target_stage,
+        )
+    except (ValueError, LookupError) as exc:
+        err_reply = f"Owner command failed for {target_raw}: {exc}"
+        if send_via_kipps:
+            kipps_client.send_whatsapp_message(owner_norm, err_reply)
+        return {
+            "owner_command": True,
+            "command": cmd,
+            "target_phone": target_raw,
+            "duplicate_ignored": False,
+            "reply_text": err_reply,
+            "error": str(exc),
+        }
+
+    db.add(ProcessedMessage(message_id=str(event.message_id), phone=owner_norm))
+    db.commit()
+
+    owner_reply = (
+        f"Updated {res['phone']} -> {res['stage']} "
+        f"(customer_notified={res['customer_notified']})."
+    )
+    if send_via_kipps:
+        kipps_client.send_whatsapp_message(owner_norm, owner_reply)
+
+    return _to_json_safe(
+        {
+            "owner_command": True,
+            "command": cmd,
+            "target_phone": res["phone"],
+            "stage": res["stage"],
+            "customer_notified": res["customer_notified"],
+            "reply_text": owner_reply,
+            "resolution": res,
+            "duplicate_ignored": False,
+        }
+    )
+
+
 @router.post("/ops/process")
 def process_ops_message(
     payload: OpsProcessRequest,
@@ -185,6 +279,15 @@ def process_ops_message(
     )
     settings = get_settings()
     kipps_client = get_kipps_client(db, settings=settings)
+    owner_res = _try_handle_owner_command(
+        db=db,
+        event=event,
+        send_via_kipps=effective_send,
+        kipps_client=kipps_client,
+        settings=settings,
+    )
+    if owner_res is not None:
+        return owner_res
     try:
         return run_opspilot_turn(
             db=db,
@@ -206,6 +309,15 @@ def kipps_webhook(
     event = _extract_kipps_webhook_event(payload)
     settings = get_settings()
     kipps_client = get_kipps_client(db, settings=settings)
+    owner_res = _try_handle_owner_command(
+        db=db,
+        event=event,
+        send_via_kipps=True,
+        kipps_client=kipps_client,
+        settings=settings,
+    )
+    if owner_res is not None:
+        return owner_res
     try:
         return run_opspilot_turn(
             db=db,

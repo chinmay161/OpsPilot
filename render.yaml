@@ -35,6 +35,8 @@ services:
         sync: false
       - key: OPSPILOT_API_KEY
         sync: false
+      - key: OWNER_PHONE
+        sync: false
       - key: KIPPS_API_KEY
         sync: false
       - key: KIPPS_CRM_SYNC_WEBHOOK_URL

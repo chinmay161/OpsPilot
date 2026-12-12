@@ -438,12 +438,63 @@ def resolve_escalation(
             norm_phone, reason=f"resolved_{next_stage.value.lower()}"
         )
 
+    lang = (conv.language if conv is not None else "en") or "en"
+    if next_stage == LeadStage.WON:
+        if lang == "hi":
+            customer_msg = f"धन्यवाद! आपका ऑर्डर और भुगतान ({note}) सत्यापित एवं कन्फर्म हो गया है। हमारी टीम शीघ्र ही डिस्पैच विवरण साझा करेगी।"
+        elif lang == "mr":
+            customer_msg = f"धन्यवाद! तुमची ऑर्डर आणि पेमेंट ({note}) पडताळून कन्फर्म केली आहे. आमची टीम लवकरच डिस्पॅच तपशील शेअर करेल."
+        else:
+            customer_msg = f"Thank you! Your order/payment ({note}) has been verified and confirmed. Our team will share dispatch details shortly."
+    elif next_stage == LeadStage.LOST:
+        if lang == "hi":
+            customer_msg = f"संपर्क करने के लिए धन्यवाद। हमने आपकी पूछताछ अभी बंद कर दी है ({note})। आवश्यकता होने पर कभी भी संदेश भेजें।"
+        elif lang == "mr":
+            customer_msg = f"संपर्क साधल्याबद्दल धन्यवाद. आम्ही ही चौकशी सध्या बंद केली आहे ({note}). गरज भासल्यास कधीही मेसेज करा."
+        else:
+            customer_msg = f"Thank you for reaching out. We have closed this enquiry for now ({note}). Feel free to message anytime."
+    else:
+        if lang == "hi":
+            customer_msg = f"हमारी टीम से अपडेट: {note}। आगे बढ़ने के लिए कृपया बताएं।"
+        elif lang == "mr":
+            customer_msg = f"आमच्या टीमकडून अपडेट: {note}. पुढे जाण्यासाठी कृपया कळवा."
+        else:
+            customer_msg = f"Update from our team: {note}. Please let us know if you would like to proceed!"
+
+    customer_notified = False
+    try:
+        kipps_client.send_whatsapp_message(norm_phone, customer_msg)
+        customer_notified = True
+    except (httpx.HTTPError, ValueError, CreditLimitExceededError, RuntimeError) as exc:
+        logger.warning(
+            "Customer notification failed during resolve_escalation for %s: %s",
+            norm_phone,
+            exc,
+        )
+        sync_warning = f"{sync_warning}; notify:{exc}".strip("; ") if sync_warning else str(exc)
+
+    if customer_notified and conv is not None:
+        msgs = _safe_json_loads(conv.messages_json, [])
+        if not isinstance(msgs, list):
+            msgs = []
+        msgs.append(
+            {
+                "role": "assistant",
+                "author": "owner_resolution",
+                "text": customer_msg,
+                "timestamp": utcnow().isoformat(),
+            }
+        )
+        conv.messages_json = json.dumps(msgs, ensure_ascii=False)
+        db.commit()
+
     return {
         "phone": norm_phone,
         "stage": next_stage.value,
         "escalated": False,
         "resolution_note": note,
         "cancelled_followups": cancelled_count,
+        "customer_notified": customer_notified,
         "sync_warning": sync_warning,
         "contact": updated_contact.model_dump(mode="json") if updated_contact else None,
     }

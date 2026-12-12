@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     KIPPS_VOICE_ENABLED: bool = False
     KIPPS_MAX_DAILY_LIVE_CALLS: int = 50
     OPSPILOT_API_KEY: str = ""
+    OWNER_PHONE: str = ""
     CORS_ORIGINS: str = "*"
     LLM_MODE: Literal["mock", "live"] = "mock"
     LLM_MODELS: str = "gemini/gemini-2.5-flash,openai/gpt-4o-mini"
