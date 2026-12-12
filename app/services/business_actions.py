@@ -9,6 +9,7 @@ from typing import Any, Optional, Union
 from urllib.parse import quote_plus
 from uuid import uuid4
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import BusinessConfig, load_business_config
@@ -97,6 +98,11 @@ class BusinessActionsService:
         gst_inr = _q2(taxable_inr * _GST_RATE)
         total_inr = _q2(taxable_inr + gst_inr)
 
+        in_stock = quantity <= item.stock_qty
+        available_stock = item.stock_qty
+        backorder_qty = max(0, quantity - item.stock_qty)
+        estimated_dispatch_days = 2 if in_stock else item.lead_time_days
+
         quote_id = f"QT-{uuid4().hex[:8].upper()}"
         items_payload = [
             {
@@ -104,6 +110,10 @@ class BusinessActionsService:
                 "name": item.name,
                 "quantity": quantity,
                 "unit_price_inr": str(unit_price_inr),
+                "in_stock": in_stock,
+                "available_stock": available_stock,
+                "backorder_qty": backorder_qty,
+                "estimated_dispatch_days": estimated_dispatch_days,
             }
         ]
 
@@ -135,7 +145,21 @@ class BusinessActionsService:
             "total_inr": total_inr,
             "requires_approval": requires_approval,
             "status": status,
+            "in_stock": in_stock,
+            "available_stock": available_stock,
+            "backorder_qty": backorder_qty,
+            "estimated_dispatch_days": estimated_dispatch_days,
         }
+
+    def get_available_slots(self) -> list[str]:
+        booked = set(
+            self.db.scalars(
+                select(Appointment.slot).where(
+                    Appointment.status.in_(("CONFIRMED", "BOOKED"))
+                )
+            )
+        )
+        return [s for s in self.config.appointment_slots if s not in booked]
 
     def book_appointment(
         self, phone: str, preferred_slot: str, purpose: str
@@ -147,6 +171,19 @@ class BusinessActionsService:
             raise ValueError("preferred_slot must be non-empty")
         if not clean_purpose:
             raise ValueError("purpose must be non-empty")
+
+        existing = self.db.scalar(
+            select(Appointment).where(
+                Appointment.slot == slot,
+                Appointment.status.in_(("CONFIRMED", "BOOKED")),
+            )
+        )
+        if existing is not None:
+            return {
+                "status": "slot_unavailable",
+                "requested_slot": slot,
+                "available_slots": self.get_available_slots(),
+            }
 
         appointment_id = f"APT-{uuid4().hex[:8].upper()}"
         appointment = Appointment(

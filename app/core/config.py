@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     LLM_KEY_RETRIES: int = Field(default=1, ge=0)
     LLM_RETRY_DELAY_SECONDS: float = Field(default=0.25, ge=0.0)
     LLM_KEY_COOLDOWN_SECONDS: int = Field(default=60, ge=0)
+    LLM_TIMEOUT_SECONDS: int = Field(default=15, ge=1)
     BUSINESS_CONFIG_PATH: str = "config/business_config.json"
 
     @model_validator(mode="before")
@@ -63,6 +64,7 @@ class Settings(BaseSettings):
             ("llm_key_retries", "LLM_KEY_RETRIES"),
             ("llm_retry_delay_seconds", "LLM_RETRY_DELAY_SECONDS"),
             ("llm_key_cooldown_seconds", "LLM_KEY_COOLDOWN_SECONDS"),
+            ("llm_timeout_seconds", "LLM_TIMEOUT_SECONDS"),
         )
         for lower_k, upper_k in aliases:
             if lower_k in out and upper_k not in out:

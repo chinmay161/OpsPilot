@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -106,15 +107,50 @@ _EXPLICIT_ESCALATION_PHRASES = (
     "व्यवस्थापक",
 )
 
-_ORDER_CONFIRM_PHRASES = (
+_PAYMENT_CLAIM_PHRASES = (
     "confirm order",
     "confirm the order",
+    "confirm my order",
     "order confirmed",
     "place the order",
     "payment done",
     "i have paid",
     "already paid",
+    "paid via upi",
+    "paid ₹",
+    "paid rs",
 )
+
+_ACTION_HANDLER_GROUP: dict[str, str] = {
+    Intent.PRODUCT_ENQUIRY.value: "inventory",
+    Intent.INVENTORY_ENQUIRY.value: "inventory",
+    Intent.BULK_PURCHASE.value: "quotation",
+    Intent.DISCOUNT_REQUEST.value: "quotation",
+    Intent.APPOINTMENT_BOOKING.value: "appointment",
+    Intent.ORDER_STATUS.value: "order",
+    Intent.PAYMENT_ENQUIRY.value: "payment",
+}
+
+_PHONE_LOCKS: dict[str, threading.Lock] = {}
+_PHONE_LOCKS_GUARD = threading.Lock()
+
+
+def _get_phone_lock(norm_phone: str) -> threading.Lock:
+    with _PHONE_LOCKS_GUARD:
+        lock = _PHONE_LOCKS.get(norm_phone)
+        if lock is None:
+            lock = threading.Lock()
+            _PHONE_LOCKS[norm_phone] = lock
+        return lock
+
+
+def _coerce_int_qty(raw: Any) -> Optional[int]:
+    return LLMClient._coerce_quantity(raw)
+
+
+def _coerce_float_discount(raw: Any) -> float:
+    val = LLMClient._coerce_discount_pct(raw)
+    return val if val is not None else 0.0
 
 
 def _to_json_safe(value: Any) -> Any:
@@ -513,11 +549,15 @@ def build_opspilot_graph(
             if reason not in escalation_reasons:
                 escalation_reasons.append(reason)
 
-        raw_disc = entities.get("discount_pct")
-        try:
-            discount_pct = float(raw_disc) if raw_disc is not None else 0.0
-        except (TypeError, ValueError):
-            discount_pct = 0.0
+        discount_pct = _coerce_float_discount(entities.get("discount_pct"))
+        if entities.get("discount_pct") is not None:
+            entities["discount_pct"] = discount_pct
+        coerced_qty = _coerce_int_qty(entities.get("quantity"))
+        if coerced_qty is not None:
+            entities["quantity"] = coerced_qty
+        elif "quantity" in entities:
+            entities.pop("quantity", None)
+
         if discount_pct > biz_cfg.max_auto_discount_pct:
             reason = (
                 f"Requested discount {discount_pct}% exceeds auto-approval limit "
@@ -531,11 +571,21 @@ def build_opspilot_graph(
         if explicit_human_req and not escalation_reasons:
             escalation_reasons.append("Customer explicitly requested human/manager escalation")
 
+        payment_claimed = bool(entities.get("order_confirmed")) or any(
+            phrase in msg_lower for phrase in _PAYMENT_CLAIM_PHRASES
+        )
+        if payment_claimed:
+            entities["payment_claimed"] = True
+            pay_reason = "Customer reported payment/confirmation — requires owner verification"
+            if pay_reason not in escalation_reasons:
+                escalation_reasons.append(pay_reason)
+
         needs_escalation = bool(
             qual.needs_escalation
             or clamped_confidence < biz_cfg.confidence_escalation_threshold
             or discount_pct > biz_cfg.max_auto_discount_pct
             or explicit_human_req
+            or payment_claimed
         )
         final_reason = "; ".join(dict.fromkeys(escalation_reasons)) if needs_escalation else None
 
@@ -582,179 +632,197 @@ def build_opspilot_graph(
         qual = state.get("qualification") or {}
         entities = qual.get("extracted_entities") or {}
         intent = qual.get("intent", Intent.PRODUCT_ENQUIRY.value)
+        secondary_intents = qual.get("secondary_intents") or []
         msg_text = str((state.get("event") or {}).get("text") or "")
 
         actions_taken = list(state.get("actions_taken") or [])
         escalated = bool(state.get("escalated"))
         escalation_reason = state.get("escalation_reason")
-        result: dict[str, Any] = {}
 
-        if intent in (Intent.PRODUCT_ENQUIRY.value, Intent.INVENTORY_ENQUIRY.value):
-            query = str(
-                entities.get("sku")
-                or entities.get("product")
-                or entities.get("product_query")
-                or entities.get("query")
-                or ""
-            )
-            items = _resolve_catalogue_matches(actions_svc, query, fallback_text=msg_text)
-            if not items and not query.strip():
-                items = actions_svc.lookup_inventory("")
-            result = {
-                "action": "inventory_lookup",
-                "query": query,
-                "items": _to_json_safe(items),
-            }
-            actions_taken.append("inventory_lookup")
+        def _run_single_action(target_intent: str) -> dict[str, Any]:
+            nonlocal escalated, escalation_reason
+            res: dict[str, Any] = {}
 
-        elif intent in (Intent.BULK_PURCHASE.value, Intent.DISCOUNT_REQUEST.value):
-            sku_raw = str(entities.get("sku") or "").strip()
-            product_query = str(
-                entities.get("product")
-                or entities.get("product_query")
-                or (state.get("contact") or {}).get("interested_product")
-                or ""
-            )
-
-            resolved_sku = ""
-            matching_items: list[dict[str, Any]] = []
-            if sku_raw:
-                matching_items = actions_svc.lookup_inventory(sku_raw)
-                if matching_items:
-                    resolved_sku = matching_items[0]["sku"]
-
-            if not resolved_sku:
-                matching_items = _resolve_catalogue_matches(
-                    actions_svc, product_query, fallback_text=msg_text
+            if target_intent in (Intent.PRODUCT_ENQUIRY.value, Intent.INVENTORY_ENQUIRY.value):
+                query = str(
+                    entities.get("sku")
+                    or entities.get("product")
+                    or entities.get("product_query")
+                    or entities.get("query")
+                    or ""
                 )
-                if matching_items:
-                    resolved_sku = matching_items[0]["sku"]
+                items = _resolve_catalogue_matches(actions_svc, query, fallback_text=msg_text)
+                if not items and not query.strip():
+                    items = actions_svc.lookup_inventory("")
+                res = {
+                    "action": "inventory_lookup",
+                    "query": query,
+                    "items": _to_json_safe(items),
+                }
+                actions_taken.append("inventory_lookup")
 
-            raw_qty = entities.get("quantity")
-            qty = int(raw_qty) if isinstance(raw_qty, (int, float)) and int(raw_qty) > 0 else None
-            raw_disc = entities.get("discount_pct")
-            try:
-                req_discount = float(raw_disc) if raw_disc is not None else 0.0
-            except (TypeError, ValueError):
-                req_discount = 0.0
-
-            if resolved_sku and qty is not None:
-                quote = actions_svc.generate_quotation(
-                    phone=norm_phone,
-                    sku=resolved_sku,
-                    quantity=qty,
-                    requested_discount_pct=req_discount,
+            elif target_intent in (Intent.BULK_PURCHASE.value, Intent.DISCOUNT_REQUEST.value):
+                sku_raw = str(entities.get("sku") or "").strip()
+                product_query = str(
+                    entities.get("product")
+                    or entities.get("product_query")
+                    or (state.get("contact") or {}).get("interested_product")
+                    or ""
                 )
-                result = _to_json_safe(quote)
-                actions_taken.append(f"quotation_generated:{quote['quote_id']}")
-                if quote.get("requires_approval"):
-                    escalated = True
-                    reason = "Requested discount exceeds auto-approval limit"
-                    if escalation_reason:
-                        if reason not in escalation_reason:
-                            escalation_reason = f"{escalation_reason}; {reason}"
-                    else:
-                        escalation_reason = reason
-            else:
-                missing_fields: list[str] = []
+
+                resolved_sku = ""
+                matching_items: list[dict[str, Any]] = []
+                if sku_raw:
+                    matching_items = actions_svc.lookup_inventory(sku_raw)
+                    if matching_items:
+                        resolved_sku = matching_items[0]["sku"]
+
                 if not resolved_sku:
-                    missing_fields.append("sku")
-                if qty is None:
-                    missing_fields.append("quantity")
-                if not matching_items:
-                    matching_items = actions_svc.lookup_inventory("")
-                result = {
-                    "action": "quotation_needs_details",
-                    "missing_fields": missing_fields,
-                    "matching_items": _to_json_safe(matching_items),
-                    "requested_discount_pct": req_discount,
-                }
-                actions_taken.append("quotation_needs_details")
-                if req_discount > biz_cfg.max_auto_discount_pct:
-                    escalated = True
-                    reason = "Requested discount exceeds auto-approval limit"
-                    if escalation_reason:
-                        if reason not in escalation_reason:
-                            escalation_reason = f"{escalation_reason}; {reason}"
+                    matching_items = _resolve_catalogue_matches(
+                        actions_svc, product_query, fallback_text=msg_text
+                    )
+                    if matching_items:
+                        resolved_sku = matching_items[0]["sku"]
+
+                qty = _coerce_int_qty(entities.get("quantity"))
+                req_discount = _coerce_float_discount(entities.get("discount_pct"))
+
+                if resolved_sku and qty is not None:
+                    quote = actions_svc.generate_quotation(
+                        phone=norm_phone,
+                        sku=resolved_sku,
+                        quantity=qty,
+                        requested_discount_pct=req_discount,
+                    )
+                    res = _to_json_safe(quote)
+                    actions_taken.append(f"quotation_generated:{quote['quote_id']}")
+                    if quote.get("requires_approval"):
+                        escalated = True
+                        reason = "Requested discount exceeds auto-approval limit"
+                        if escalation_reason:
+                            if reason not in escalation_reason:
+                                escalation_reason = f"{escalation_reason}; {reason}"
+                        else:
+                            escalation_reason = reason
+                else:
+                    missing_fields: list[str] = []
+                    if not resolved_sku:
+                        missing_fields.append("sku")
+                    if qty is None:
+                        missing_fields.append("quantity")
+                    if not matching_items:
+                        matching_items = actions_svc.lookup_inventory("")
+                    res = {
+                        "action": "quotation_needs_details",
+                        "missing_fields": missing_fields,
+                        "matching_items": _to_json_safe(matching_items),
+                        "requested_discount_pct": req_discount,
+                    }
+                    actions_taken.append("quotation_needs_details")
+                    if req_discount > biz_cfg.max_auto_discount_pct:
+                        escalated = True
+                        reason = "Requested discount exceeds auto-approval limit"
+                        if escalation_reason:
+                            if reason not in escalation_reason:
+                                escalation_reason = f"{escalation_reason}; {reason}"
+                        else:
+                            escalation_reason = reason
+
+            elif target_intent == Intent.APPOINTMENT_BOOKING.value:
+                slot = str(entities.get("preferred_slot") or "").strip()
+                if not slot:
+                    for cfg_slot in biz_cfg.appointment_slots:
+                        if cfg_slot.lower() in msg_text.lower():
+                            slot = cfg_slot
+                            break
+
+                if slot:
+                    purpose = str(
+                        entities.get("purpose") or "Showroom Visit & Product Consultation"
+                    )
+                    apt = actions_svc.book_appointment(
+                        phone=norm_phone,
+                        preferred_slot=slot,
+                        purpose=purpose,
+                    )
+                    res = _to_json_safe(apt)
+                    if apt.get("status") == "slot_unavailable":
+                        actions_taken.append("appointment_slot_unavailable")
                     else:
-                        escalation_reason = reason
+                        actions_taken.append("appointment_booked")
+                else:
+                    res = {
+                        "action": "appointment_slots_offered",
+                        "available_slots": actions_svc.get_available_slots(),
+                        "missing_fields": ["preferred_slot"],
+                    }
+                    actions_taken.append("appointment_slots_offered")
 
-        elif intent == Intent.APPOINTMENT_BOOKING.value:
-            slot = str(entities.get("preferred_slot") or "").strip()
-            if not slot:
-                # Check if message directly contains one of the configured slots
-                for cfg_slot in biz_cfg.appointment_slots:
-                    if cfg_slot.lower() in msg_text.lower():
-                        slot = cfg_slot
-                        break
-
-            if slot:
-                purpose = str(
-                    entities.get("purpose") or "Showroom Visit & Product Consultation"
-                )
-                apt = actions_svc.book_appointment(
+            elif target_intent == Intent.ORDER_STATUS.value:
+                order_id = entities.get("order_id")
+                order_res = actions_svc.lookup_order(
                     phone=norm_phone,
-                    preferred_slot=slot,
-                    purpose=purpose,
+                    order_id=str(order_id) if order_id else None,
                 )
-                result = _to_json_safe(apt)
-                actions_taken.append("appointment_booked")
-            else:
-                result = {
-                    "action": "appointment_slots_offered",
-                    "available_slots": list(biz_cfg.appointment_slots),
-                    "missing_fields": ["preferred_slot"],
-                }
-                actions_taken.append("appointment_slots_offered")
+                res = _to_json_safe(order_res)
+                actions_taken.append("order_lookup")
 
-        elif intent == Intent.ORDER_STATUS.value:
-            order_id = entities.get("order_id")
-            order_res = actions_svc.lookup_order(
-                phone=norm_phone,
-                order_id=str(order_id) if order_id else None,
-            )
-            result = _to_json_safe(order_res)
-            actions_taken.append("order_lookup")
-
-        elif intent == Intent.PAYMENT_ENQUIRY.value:
-            latest_quote = db.scalar(
-                select(Quotation)
-                .where(Quotation.phone == norm_phone)
-                .order_by(Quotation.created_at.desc())
-            )
-            if latest_quote is not None:
-                pay_res = actions_svc.generate_payment_link(
-                    phone=norm_phone,
-                    amount_inr=latest_quote.total_inr,
-                    reference_id=latest_quote.quote_id,
+            elif target_intent == Intent.PAYMENT_ENQUIRY.value:
+                latest_quote = db.scalar(
+                    select(Quotation)
+                    .where(Quotation.phone == norm_phone)
+                    .order_by(Quotation.created_at.desc())
                 )
-                result = _to_json_safe(pay_res)
-                actions_taken.append("payment_link_generated")
-            else:
-                order_res = actions_svc.lookup_order(phone=norm_phone)
-                pending_order = next(
-                    (
-                        o
-                        for o in (order_res.get("orders") or [])
-                        if o.get("payment_status") != "PAID"
-                    ),
-                    None,
-                )
-                if pending_order is not None:
+                if latest_quote is not None:
                     pay_res = actions_svc.generate_payment_link(
                         phone=norm_phone,
-                        amount_inr=int(pending_order["amount_inr"]),
-                        reference_id=str(pending_order["order_id"]),
+                        amount_inr=latest_quote.total_inr,
+                        reference_id=latest_quote.quote_id,
                     )
-                    result = _to_json_safe(pay_res)
+                    res = _to_json_safe(pay_res)
                     actions_taken.append("payment_link_generated")
                 else:
-                    result = {
-                        "action": "payment_link_unavailable",
-                        "found": False,
-                        "reason": "No open quotation or pending order found for this phone number.",
-                    }
-                    actions_taken.append("payment_lookup_empty")
+                    order_res = actions_svc.lookup_order(phone=norm_phone)
+                    pending_order = next(
+                        (
+                            o
+                            for o in (order_res.get("orders") or [])
+                            if o.get("payment_status") != "PAID"
+                        ),
+                        None,
+                    )
+                    if pending_order is not None:
+                        pay_res = actions_svc.generate_payment_link(
+                            phone=norm_phone,
+                            amount_inr=int(pending_order["amount_inr"]),
+                            reference_id=str(pending_order["order_id"]),
+                        )
+                        res = _to_json_safe(pay_res)
+                        actions_taken.append("payment_link_generated")
+                    else:
+                        res = {
+                            "action": "payment_link_unavailable",
+                            "found": False,
+                            "reason": "No open quotation or pending order found for this phone number.",
+                        }
+                        actions_taken.append("payment_lookup_empty")
+
+            return res
+
+        result = _run_single_action(intent)
+
+        primary_group = _ACTION_HANDLER_GROUP.get(intent, intent)
+        for sec in secondary_intents:
+            sec_str = str(sec)
+            if (
+                sec_str in _ACTIONABLE_INTENTS
+                and sec_str != intent
+                and _ACTION_HANDLER_GROUP.get(sec_str, sec_str) != primary_group
+            ):
+                sec_result = _run_single_action(sec_str)
+                if sec_result:
+                    result["secondary_action_result"] = sec_result
+                break
 
         trace = _append_trace(
             state,
@@ -793,18 +861,30 @@ def build_opspilot_graph(
 
         current_stage = str(contact_dict.get("stage") or LeadStage.NEW_LEAD.value)
         msg_lower = str((state.get("event") or {}).get("text") or "").lower()
-        order_confirmed = bool(entities.get("order_confirmed")) or any(
-            phrase in msg_lower for phrase in _ORDER_CONFIRM_PHRASES
+        payment_claimed = (
+            bool(entities.get("payment_claimed"))
+            or bool(entities.get("order_confirmed"))
+            or any(phrase in msg_lower for phrase in _PAYMENT_CLAIM_PHRASES)
+        )
+        secondary_res = action_res.get("secondary_action_result") or {}
+        has_quote = bool(action_res.get("quote_id") or secondary_res.get("quote_id"))
+        has_apt = bool(action_res.get("appointment_id") or secondary_res.get("appointment_id"))
+        has_found = bool(action_res.get("found") or secondary_res.get("found"))
+        has_items = bool(action_res.get("items") or secondary_res.get("items"))
+        requires_approval = bool(
+            action_res.get("requires_approval") or secondary_res.get("requires_approval")
         )
 
-        # Determine non-regressive target stage
+        # Determine non-regressive target stage (customers can NEVER self-declare WON)
         target_stage = current_stage
-        if order_confirmed:
-            target_stage = LeadStage.WON.value
-        elif intent == Intent.DISCOUNT_REQUEST.value or bool(action_res.get("requires_approval")):
+        if payment_claimed:
             if _STAGE_RANK.get(current_stage, 0) < _STAGE_RANK[LeadStage.WON.value]:
                 target_stage = LeadStage.NEGOTIATION.value
-        elif action_res.get("quote_id"):
+            escalated = True
+        elif intent == Intent.DISCOUNT_REQUEST.value or requires_approval:
+            if _STAGE_RANK.get(current_stage, 0) < _STAGE_RANK[LeadStage.WON.value]:
+                target_stage = LeadStage.NEGOTIATION.value
+        elif has_quote:
             if _STAGE_RANK.get(current_stage, 0) < _STAGE_RANK[LeadStage.QUOTATION_SENT.value]:
                 target_stage = LeadStage.QUOTATION_SENT.value
         elif current_stage == LeadStage.NEW_LEAD.value and (
@@ -812,9 +892,9 @@ def build_opspilot_graph(
             or bool(entities.get("product"))
             or bool(entities.get("sku"))
             or budget_inr is not None
-            or bool(action_res.get("appointment_id"))
-            or bool(action_res.get("found"))
-            or bool(action_res.get("items"))
+            or has_apt
+            or has_found
+            or has_items
         ):
             target_stage = LeadStage.QUALIFIED.value
 
@@ -831,20 +911,16 @@ def build_opspilot_graph(
         if is_returning:
             tags.append("Returning Customer")
 
-        qty_val = entities.get("quantity")
+        qty_val = _coerce_int_qty(entities.get("quantity"))
         bulk_triggered = (
             intent == Intent.BULK_PURCHASE.value
             or Intent.BULK_PURCHASE.value in secondary_intents
-            or (isinstance(qty_val, int) and qty_val >= 5)
+            or (qty_val is not None and qty_val >= 5)
         )
         if bulk_triggered:
             tags.append("Bulk Order")
 
-        raw_disc = entities.get("discount_pct")
-        try:
-            req_disc = float(raw_disc) if raw_disc is not None else 0.0
-        except (TypeError, ValueError):
-            req_disc = 0.0
+        req_disc = _coerce_float_discount(entities.get("discount_pct"))
         if intent == Intent.DISCOUNT_REQUEST.value or req_disc > 0:
             tags.append("Discount Requested")
 
@@ -853,6 +929,9 @@ def build_opspilot_graph(
 
         if "appointment_booked" in actions_taken:
             tags.append("Appointment Booked")
+
+        if payment_claimed:
+            tags.append("Payment Claimed - Verify")
 
         if escalated:
             tags.append("Needs Human Review")
@@ -1057,6 +1136,12 @@ def build_opspilot_graph(
         escalated = bool(state.get("escalated"))
         escalation_reason = state.get("escalation_reason") or ""
         msg_text = str((state.get("event") or {}).get("text") or "")
+        history = state.get("history") or []
+        history_lines = [
+            f"{turn.get('role', 'user')}: {turn.get('text', '')}"
+            for turn in history[-6:]
+            if isinstance(turn, dict)
+        ]
 
         system_prompt = (
             f"You are the WhatsApp sales & operations assistant for {biz_cfg.business_name} ({biz_cfg.city}).\n"
@@ -1064,14 +1149,19 @@ def build_opspilot_graph(
             "Format cleanly for WhatsApp mobile reading: short concise paragraphs, simple *bold* emphasis, "
             "clean bullet points where helpful, and Indian ₹ comma formatting (e.g., ₹2,50,000). "
             "Do NOT output markdown tables, # headings, or raw JSON.\n"
-            "Strict grounding: use ONLY exact INR amounts, GST figures, quote IDs, stock counts, slots, "
-            "order IDs, and links from the Business action result JSON. Never invent numbers or SKUs.\n"
+            "Strict grounding: use ONLY exact INR amounts, GST figures, quote IDs, stock counts, dispatch days, "
+            "slots, order IDs, and links from the Business action result JSON. Never invent numbers or SKUs.\n"
+            "If in_stock is false, clearly state available_stock, backorder_qty, and estimated_dispatch_days.\n"
+            "If status is slot_unavailable, politely ask the customer to choose from available_slots.\n"
             "If Escalated is true, politely inform the customer in their language that a specialist/manager "
-            "is reviewing their request and will respond shortly."
+            "is reviewing/verifying their request and will respond shortly."
         )
         user_prompt = (
             f"Target language: {language}\n"
             f"Customer name: {contact.get('name') or 'Customer'}\n"
+            f"Recent conversation history:\n"
+            + ("\n".join(history_lines) if history_lines else "(none)")
+            + "\n"
             f"Customer message: {msg_text}\n"
             f"Detected intent: {qual.get('intent', 'PRODUCT_ENQUIRY')}\n"
             f"Escalated: {'true' if escalated else 'false'}\n"
@@ -1260,12 +1350,14 @@ def run_opspilot_turn(
         business_config=business_config,
         settings=settings,
     )
+    norm_phone = normalize_phone(event.phone)
     initial_state: OpsPilotState = {
         "event": event.model_dump(mode="json"),
         "send_via_kipps": send_via_kipps,
         "trace": [],
     }
-    final_state: OpsPilotState = compiled.invoke(initial_state)
+    with _get_phone_lock(norm_phone):
+        final_state: OpsPilotState = compiled.invoke(initial_state)
 
     qualification = final_state.get("qualification") or {}
     return {

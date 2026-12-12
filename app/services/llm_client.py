@@ -207,6 +207,7 @@ class LLMClient:
     ) -> None:
         self.settings = settings or get_settings()
         self.models: list[str] = self.settings.llm_models_list
+        self.timeout_seconds: int = int(self.settings.LLM_TIMEOUT_SECONDS)
         keys_by_provider = {
             provider: self.settings.get_provider_api_keys(provider)
             for provider in ("gemini", "groq", "openai")
@@ -427,6 +428,36 @@ class LLMClient:
             return 50
         return max(0, min(100, val))
 
+    @staticmethod
+    def _coerce_quantity(raw: Any) -> Optional[int]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            return raw if raw > 0 else None
+        if isinstance(raw, float):
+            val = int(round(raw))
+            return val if val > 0 else None
+        if isinstance(raw, str):
+            match = re.search(r"(\d+(?:\.\d+)?)", raw.strip())
+            if match:
+                val = int(round(float(match.group(1))))
+                return val if val > 0 else None
+        return None
+
+    @staticmethod
+    def _coerce_discount_pct(raw: Any) -> Optional[float]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, (int, float)):
+            val = float(raw)
+            return val if val >= 0.0 else None
+        if isinstance(raw, str):
+            match = re.search(r"(-?\d+(?:\.\d+)?)", raw.strip())
+            if match:
+                val = float(match.group(1))
+                return val if val >= 0.0 else None
+        return None
+
     @classmethod
     def _normalize_json_payload(
         cls, data: dict[str, Any], response_model: Type[T]
@@ -452,7 +483,20 @@ class LLMClient:
             out["secondary_intents"] = []
 
         raw_entities = out.get("extracted_entities")
-        out["extracted_entities"] = dict(raw_entities) if isinstance(raw_entities, dict) else {}
+        entities_out = dict(raw_entities) if isinstance(raw_entities, dict) else {}
+        if "quantity" in entities_out and entities_out["quantity"] is not None:
+            coerced_qty = cls._coerce_quantity(entities_out["quantity"])
+            if coerced_qty is not None:
+                entities_out["quantity"] = coerced_qty
+            else:
+                entities_out.pop("quantity", None)
+        if "discount_pct" in entities_out and entities_out["discount_pct"] is not None:
+            coerced_disc = cls._coerce_discount_pct(entities_out["discount_pct"])
+            if coerced_disc is not None:
+                entities_out["discount_pct"] = coerced_disc
+            else:
+                entities_out.pop("discount_pct", None)
+        out["extracted_entities"] = entities_out
 
         out["budget_inr"] = cls._coerce_budget_inr(out.get("budget_inr"))
         out["priority"] = cls._normalize_priority_value(out.get("priority"))
@@ -581,7 +625,9 @@ class LLMClient:
         ]
 
         def _run(model: str, api_key: Optional[str], _key_label: str) -> str:
-            kwargs: dict[str, Any] = {"api_key": api_key} if api_key else {}
+            kwargs: dict[str, Any] = {"timeout": self.timeout_seconds}
+            if api_key:
+                kwargs["api_key"] = api_key
             response = litellm.completion(model=model, messages=messages, **kwargs)
             return self._extract_content(response)
 
@@ -607,7 +653,9 @@ class LLMClient:
         ).strip()
 
         def _run(model: str, api_key: Optional[str], key_label: str) -> T:
-            kwargs: dict[str, Any] = {"api_key": api_key} if api_key else {}
+            kwargs: dict[str, Any] = {"timeout": self.timeout_seconds}
+            if api_key:
+                kwargs["api_key"] = api_key
             attempt_messages: list[dict[str, str]] = [
                 {"role": "system", "content": augmented_system},
                 {"role": "user", "content": user_prompt},
@@ -807,11 +855,15 @@ class LLMClient:
             for phrase in (
                 "confirm order",
                 "confirm the order",
+                "confirm my order",
                 "order confirmed",
                 "place the order",
                 "payment done",
                 "i have paid",
                 "already paid",
+                "paid via upi",
+                "paid ₹",
+                "paid rs",
             )
         ):
             entities["order_confirmed"] = True
@@ -962,8 +1014,21 @@ class LLMClient:
         intent = self._infer_intent(current_msg, entities=entities)
         secondary_intents: list[Intent] = []
         qty = entities.get("quantity")
+        has_quote_cue = any(
+            kw in lower for kw in ("quote", "quotation", "price", "bulk", "wholesale")
+        ) or (isinstance(qty, int) and qty > 0 and bool(entities.get("product")))
+        has_appt_cue = bool(entities.get("preferred_slot")) or any(
+            kw in lower for kw in ("appointment", "visit", "showroom", "slot", "book", "meeting", "demo")
+        )
+        if intent == Intent.APPOINTMENT_BOOKING and has_quote_cue:
+            intent = Intent.BULK_PURCHASE if (isinstance(qty, int) and qty >= 5) else Intent.PRODUCT_ENQUIRY
+            secondary_intents.append(Intent.APPOINTMENT_BOOKING)
+        elif intent in (Intent.BULK_PURCHASE, Intent.PRODUCT_ENQUIRY, Intent.DISCOUNT_REQUEST) and has_appt_cue:
+            secondary_intents.append(Intent.APPOINTMENT_BOOKING)
+
         if intent == Intent.DISCOUNT_REQUEST and (isinstance(qty, int) and qty >= 5 or "bulk" in lower):
-            secondary_intents.append(Intent.BULK_PURCHASE)
+            if Intent.BULK_PURCHASE not in secondary_intents:
+                secondary_intents.append(Intent.BULK_PURCHASE)
 
         budget_inr = entities.get("budget_inr")
         if budget_inr is None and intent == Intent.BULK_PURCHASE and isinstance(qty, int) and qty >= 10:
@@ -1052,111 +1117,132 @@ class LLMClient:
 
         parts: list[str] = []
 
-        if action_data.get("quote_id"):
-            qid = action_data["quote_id"]
-            prod = action_data.get("product_name", action_data.get("sku", "Product"))
-            qty = action_data.get("quantity", 1)
-            disc = action_data.get("discount_pct", 0)
-            gst = action_data.get("gst_inr", 0)
-            total = action_data.get("total_inr", 0)
-            if language == "hi":
-                parts.append(
-                    f"{prod} ({qty} नग) के लिए आपका कोटेशन {qid} तैयार है: छूट {disc}%, 18% GST ₹{gst}, कुल राशि ₹{total}।"
-                )
-            elif language == "mr":
-                parts.append(
-                    f"{prod} ({qty} नग) साठी तुमचे कोटेशन {qid} तयार आहे: सवलत {disc}%, 18% GST ₹{gst}, एकूण रक्कम ₹{total}."
-                )
-            else:
-                parts.append(
-                    f"Quotation {qid} for {qty}x {prod}: {disc}% discount, 18% GST ₹{gst}, total ₹{total}."
-                )
-
-        elif action_data.get("action") == "quotation_needs_details":
-            items = action_data.get("matching_items") or []
-            item_desc = ", ".join(
-                f"{it.get('name')} ({it.get('sku')}, ₹{it.get('unit_price_inr')}, stock {it.get('stock_qty')})"
-                for it in items[:3]
-            )
-            missing = ", ".join(action_data.get("missing_fields") or ["quantity"])
-            if language == "hi":
-                parts.append(f"सटीक कोटेशन के लिए कृपया {missing} बताएं। उपलब्ध उत्पाद: {item_desc or 'कैटलॉग उपलब्ध है'}।")
-            elif language == "mr":
-                parts.append(f"अचूक कोटेशनसाठी कृपया {missing} कळवा. उपलब्ध उत्पादने: {item_desc or 'कॅटलॉग उपलब्ध आहे'}.")
-            else:
-                parts.append(f"To prepare your exact quotation, please share the {missing}. Matching items: {item_desc or 'see catalogue'}.")
-
-        elif action_data.get("action") == "inventory_lookup":
-            items = action_data.get("items") or []
-            if items:
-                summary_str = "; ".join(
-                    f"{it['name']} (SKU {it['sku']}, ₹{it['unit_price_inr']}, stock: {it['stock_qty']})"
-                    for it in items[:4]
-                )
+        def _append_action_text(data: dict[str, Any]) -> None:
+            if data.get("quote_id"):
+                qid = data["quote_id"]
+                prod = data.get("product_name", data.get("sku", "Product"))
+                qty = data.get("quantity", 1)
+                disc = data.get("discount_pct", 0)
+                gst = data.get("gst_inr", 0)
+                total = data.get("total_inr", 0)
+                in_stock = data.get("in_stock", True)
+                avail = data.get("available_stock")
+                backorder = data.get("backorder_qty", 0)
+                dispatch_days = data.get("estimated_dispatch_days", 2)
                 if language == "hi":
-                    parts.append(f"हमारे पास उपलब्ध उत्पाद: {summary_str}।")
+                    msg = f"{prod} ({qty} नग) के लिए आपका कोटेशन {qid} तैयार है: छूट {disc}%, 18% GST ₹{gst}, कुल राशि ₹{total}।"
+                    if not in_stock:
+                        msg += f" (स्टॉक में {avail} नग उपलब्ध, {backorder} नग बैकऑर्डर; अनुमानित डिस्पैच {dispatch_days} दिन)"
                 elif language == "mr":
-                    parts.append(f"आमच्याकडे उपलब्ध उत्पादने: {summary_str}.")
+                    msg = f"{prod} ({qty} नग) साठी तुमचे कोटेशन {qid} तयार आहे: सवलत {disc}%, 18% GST ₹{gst}, एकूण रक्कम ₹{total}."
+                    if not in_stock:
+                        msg += f" (स्टॉकमध्ये {avail} नग उपलब्ध, {backorder} नग बॅकऑर्डर; अंदाजे डिस्पॅच {dispatch_days} दिवस)"
                 else:
-                    parts.append(f"Here is what we currently have in stock: {summary_str}.")
-            else:
+                    msg = f"Quotation {qid} for {qty}x {prod}: {disc}% discount, 18% GST ₹{gst}, total ₹{total}."
+                    if not in_stock:
+                        msg += f" Note: {avail} units in stock, {backorder} on backorder (estimated dispatch: {dispatch_days} days)."
+                parts.append(msg)
+
+            elif data.get("action") == "quotation_needs_details":
+                items = data.get("matching_items") or []
+                item_desc = ", ".join(
+                    f"{it.get('name')} ({it.get('sku')}, ₹{it.get('unit_price_inr')}, stock {it.get('stock_qty')})"
+                    for it in items[:3]
+                )
+                missing = ", ".join(data.get("missing_fields") or ["quantity"])
                 if language == "hi":
-                    parts.append("माफ़ कीजिए, इस खोज के लिए कोई उत्पाद नहीं मिला।")
+                    parts.append(f"सटीक कोटेशन के लिए कृपया {missing} बताएं। उपलब्ध उत्पाद: {item_desc or 'कैटलॉग उपलब्ध है'}।")
                 elif language == "mr":
-                    parts.append("माफ करा, या शोधासाठी कोणतेही उत्पादन सापडले नाही.")
+                    parts.append(f"अचूक कोटेशनसाठी कृपया {missing} कळवा. उपलब्ध उत्पादने: {item_desc or 'कॅटलॉग उपलब्ध आहे'}.")
                 else:
-                    parts.append("Sorry, I could not find matching items for that query.")
+                    parts.append(f"To prepare your exact quotation, please share the {missing}. Matching items: {item_desc or 'see catalogue'}.")
 
-        elif action_data.get("appointment_id"):
-            aid = action_data["appointment_id"]
-            slot = action_data.get("slot")
-            if language == "hi":
-                parts.append(f"आपकी शोरूम विज़िट ({aid}) {slot} के लिए कन्फर्म हो गई है।")
-            elif language == "mr":
-                parts.append(f"तुमची शोरूम भेट ({aid}) {slot} साठी निश्चित झाली आहे.")
-            else:
-                parts.append(f"Your showroom appointment {aid} is confirmed for {slot}.")
+            elif data.get("action") == "inventory_lookup":
+                items = data.get("items") or []
+                if items:
+                    summary_str = "; ".join(
+                        f"{it['name']} (SKU {it['sku']}, ₹{it['unit_price_inr']}, stock: {it['stock_qty']})"
+                        for it in items[:4]
+                    )
+                    if language == "hi":
+                        parts.append(f"हमारे पास उपलब्ध उत्पाद: {summary_str}।")
+                    elif language == "mr":
+                        parts.append(f"आमच्याकडे उपलब्ध उत्पादने: {summary_str}.")
+                    else:
+                        parts.append(f"Here is what we currently have in stock: {summary_str}.")
+                else:
+                    if language == "hi":
+                        parts.append("माफ़ कीजिए, इस खोज के लिए कोई उत्पाद नहीं मिला।")
+                    elif language == "mr":
+                        parts.append("माफ करा, या शोधासाठी कोणतेही उत्पादन सापडले नाही.")
+                    else:
+                        parts.append("Sorry, I could not find matching items for that query.")
 
-        elif action_data.get("action") == "appointment_slots_offered":
-            slots = ", ".join(action_data.get("available_slots") or [])
-            if language == "hi":
-                parts.append(f"कृपया शोरूम विज़िट के लिए एक स्लॉट चुनें: {slots}।")
-            elif language == "mr":
-                parts.append(f"कृपया शोरूम भेटीसाठी यापैकी एक वेळ निवडा: {slots}.")
-            else:
-                parts.append(f"Please choose one of our available showroom slots: {slots}.")
-
-        elif "found" in action_data and ("order" in action_data or action_data.get("action") == "payment_link_unavailable"):
-            if action_data.get("found") and action_data.get("order"):
-                ord_obj = action_data["order"]
-                oid = ord_obj.get("order_id")
-                ostatus = ord_obj.get("status")
-                eta = ord_obj.get("eta")
-                amt = ord_obj.get("amount_inr")
+            elif data.get("status") == "slot_unavailable":
+                req_slot = data.get("requested_slot") or "that slot"
+                slots = ", ".join(data.get("available_slots") or []) or "none available"
                 if language == "hi":
-                    parts.append(f"ऑर्डर {oid} की स्थिति {ostatus} है (अनुमानित डिलीवरी: {eta}, राशि: ₹{amt})।")
+                    parts.append(f"माफ़ कीजिए, {req_slot} पहले से बुक है। उपलब्ध स्लॉट: {slots}।")
                 elif language == "mr":
-                    parts.append(f"ऑर्डर {oid} ची स्थिती {ostatus} आहे (अंदाजे डिलिव्हरी: {eta}, रक्कम: ₹{amt}).")
+                    parts.append(f"माफ करा, {req_slot} ही वेळ आधीच बुक आहे. उपलब्ध स्लॉट: {slots}.")
                 else:
-                    parts.append(f"Order {oid} is currently {ostatus} (ETA: {eta}, amount: ₹{amt}).")
-            else:
-                if language == "hi":
-                    parts.append("इस नंबर पर कोई संबंधित ऑर्डर या लंबित भुगतान नहीं मिला।")
-                elif language == "mr":
-                    parts.append("या नंबरवर कोणताही संबंधित ऑर्डर किंवा प्रलंबित पेमेंट आढळले नाही.")
-                else:
-                    parts.append("No matching order or open quotation was found for this phone number.")
+                    parts.append(f"Sorry, {req_slot} is already booked. Available showroom slots: {slots}.")
 
-        elif action_data.get("payment_url"):
-            url = action_data["payment_url"]
-            amt = action_data.get("amount_inr")
-            ref = action_data.get("reference_id")
-            if language == "hi":
-                parts.append(f"संदर्भ {ref} के लिए ₹{amt} का भुगतान लिंक: {url}")
-            elif language == "mr":
-                parts.append(f"संदर्भ {ref} साठी ₹{amt} चा पेमेंट लिंक: {url}")
-            else:
-                parts.append(f"Payment link for {ref} (₹{amt}): {url}")
+            elif data.get("appointment_id"):
+                aid = data["appointment_id"]
+                slot = data.get("slot")
+                if language == "hi":
+                    parts.append(f"आपकी शोरूम विज़िट ({aid}) {slot} के लिए कन्फर्म हो गई है।")
+                elif language == "mr":
+                    parts.append(f"तुमची शोरूम भेट ({aid}) {slot} साठी निश्चित झाली आहे.")
+                else:
+                    parts.append(f"Your showroom appointment {aid} is confirmed for {slot}.")
+
+            elif data.get("action") == "appointment_slots_offered":
+                slots = ", ".join(data.get("available_slots") or [])
+                if language == "hi":
+                    parts.append(f"कृपया शोरूम विज़िट के लिए एक स्लॉट चुनें: {slots}।")
+                elif language == "mr":
+                    parts.append(f"कृपया शोरूम भेटीसाठी यापैकी एक वेळ निवडा: {slots}.")
+                else:
+                    parts.append(f"Please choose one of our available showroom slots: {slots}.")
+
+            elif "found" in data and ("order" in data or data.get("action") == "payment_link_unavailable"):
+                if data.get("found") and data.get("order"):
+                    ord_obj = data["order"]
+                    oid = ord_obj.get("order_id")
+                    ostatus = ord_obj.get("status")
+                    eta = ord_obj.get("eta")
+                    amt = ord_obj.get("amount_inr")
+                    if language == "hi":
+                        parts.append(f"ऑर्डर {oid} की स्थिति {ostatus} है (अनुमानित डिलीवरी: {eta}, राशि: ₹{amt})।")
+                    elif language == "mr":
+                        parts.append(f"ऑर्डर {oid} ची स्थिती {ostatus} आहे (अंदाजे डिलिव्हरी: {eta}, रक्कम: ₹{amt}).")
+                    else:
+                        parts.append(f"Order {oid} is currently {ostatus} (ETA: {eta}, amount: ₹{amt}).")
+                else:
+                    if language == "hi":
+                        parts.append("इस नंबर पर कोई संबंधित ऑर्डर या लंबित भुगतान नहीं मिला।")
+                    elif language == "mr":
+                        parts.append("या नंबरवर कोणताही संबंधित ऑर्डर किंवा प्रलंबित पेमेंट आढळले नाही.")
+                    else:
+                        parts.append("No matching order or open quotation was found for this phone number.")
+
+            elif data.get("payment_url"):
+                url = data["payment_url"]
+                amt = data.get("amount_inr")
+                ref = data.get("reference_id")
+                if language == "hi":
+                    parts.append(f"संदर्भ {ref} के लिए ₹{amt} का भुगतान लिंक: {url}")
+                elif language == "mr":
+                    parts.append(f"संदर्भ {ref} साठी ₹{amt} चा पेमेंट लिंक: {url}")
+                else:
+                    parts.append(f"Payment link for {ref} (₹{amt}): {url}")
+
+        _append_action_text(action_data)
+        secondary_data = action_data.get("secondary_action_result")
+        if isinstance(secondary_data, dict) and secondary_data:
+            _append_action_text(secondary_data)
 
         if escalated:
             parts.append(escalation_notice)

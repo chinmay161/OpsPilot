@@ -27,6 +27,8 @@ services:
         value: "0.25"
       - key: LLM_KEY_COOLDOWN_SECONDS
         value: "60"
+      - key: LLM_TIMEOUT_SECONDS
+        value: "15"
       - key: KIPPS_API_BASE_URL
         value: https://api.kipps.ai
       - key: DATABASE_URL
