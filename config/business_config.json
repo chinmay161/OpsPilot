@@ -1,0 +1,109 @@
+{
+  "business_name": "Apex Furniture Studio",
+  "industry": "Furniture & Commercial Interiors",
+  "city": "Pune, Maharashtra",
+  "currency": "INR",
+  "max_auto_discount_pct": 10,
+  "high_value_threshold_inr": 100000,
+  "confidence_escalation_threshold": 0.70,
+  "supported_languages": ["en", "hi", "mr"],
+  "catalogue": [
+    {
+      "sku": "AFS-CHR-001",
+      "name": "Apex ErgoPro Mesh Office Chair",
+      "category": "Office Seating",
+      "unit_price_inr": 12500,
+      "stock_qty": 45,
+      "bulk_min_qty": 10,
+      "bulk_discount_pct": 8,
+      "lead_time_days": 3
+    },
+    {
+      "sku": "AFS-DSK-002",
+      "name": "Apex Sit-Stand Motorized Desk (150 cm x 75 cm)",
+      "category": "Workstations & Desks",
+      "unit_price_inr": 28000,
+      "stock_qty": 20,
+      "bulk_min_qty": 5,
+      "bulk_discount_pct": 10,
+      "lead_time_days": 5
+    },
+    {
+      "sku": "AFS-TBL-003",
+      "name": "Apex 6-Seater Teak Laminate Conference Table (240 cm)",
+      "category": "Conference & Meeting",
+      "unit_price_inr": 45000,
+      "stock_qty": 8,
+      "bulk_min_qty": 2,
+      "bulk_discount_pct": 7,
+      "lead_time_days": 7
+    },
+    {
+      "sku": "AFS-SOF-004",
+      "name": "Apex 3-Seater Reception Lounge Sofa (210 cm)",
+      "category": "Reception & Lounge",
+      "unit_price_inr": 36000,
+      "stock_qty": 10,
+      "bulk_min_qty": 3,
+      "bulk_discount_pct": 8,
+      "lead_time_days": 7
+    },
+    {
+      "sku": "AFS-WKS-005",
+      "name": "Apex 4-Seat Modular Workstation Cluster (240 cm x 120 cm)",
+      "category": "Workstations & Desks",
+      "unit_price_inr": 64000,
+      "stock_qty": 12,
+      "bulk_min_qty": 3,
+      "bulk_discount_pct": 10,
+      "lead_time_days": 10
+    },
+    {
+      "sku": "AFS-CAB-006",
+      "name": "Apex Executive Steel-Wood Storage Cabinet (180 cm)",
+      "category": "Storage & Cabinets",
+      "unit_price_inr": 18500,
+      "stock_qty": 25,
+      "bulk_min_qty": 5,
+      "bulk_discount_pct": 6,
+      "lead_time_days": 4
+    }
+  ],
+  "appointment_slots": [
+    "2026-12-12 11:00 IST",
+    "2026-12-12 15:30 IST",
+    "2026-12-13 11:00 IST",
+    "2026-12-13 16:00 IST",
+    "2026-12-14 10:30 IST",
+    "2026-12-14 14:30 IST"
+  ],
+  "sample_orders": [
+    {
+      "order_id": "AFS-ORD-1001",
+      "phone": "+919823011223",
+      "product": "Apex ErgoPro Mesh Office Chair (x12)",
+      "status": "DISPATCHED",
+      "eta": "2026-12-13",
+      "amount_inr": 162840,
+      "payment_status": "PAID"
+    },
+    {
+      "order_id": "AFS-ORD-1002",
+      "phone": "+919850044556",
+      "product": "Apex 4-Seat Modular Workstation Cluster (240 cm x 120 cm) (x2)",
+      "status": "IN_PRODUCTION",
+      "eta": "2026-12-18",
+      "amount_inr": 151040,
+      "payment_status": "PARTIAL_ADVANCE"
+    },
+    {
+      "order_id": "AFS-ORD-1003",
+      "phone": "+919765077889",
+      "product": "Apex 6-Seater Teak Laminate Conference Table (240 cm) (x1)",
+      "status": "READY_FOR_DELIVERY",
+      "eta": "2026-12-12",
+      "amount_inr": 53100,
+      "payment_status": "PENDING"
+    }
+  ]
+}

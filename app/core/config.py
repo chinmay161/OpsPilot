@@ -1,0 +1,124 @@
+"""Application settings and typed business configuration loader."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal, Optional, Union
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime settings loaded from environment variables and `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    APP_ENV: str = "development"
+    DATABASE_URL: str = "sqlite:///./opspilot.db"
+    KIPPS_MODE: Literal["mock", "live"] = "mock"
+    KIPPS_API_BASE_URL: str = "https://api.kipps.ai"
+    KIPPS_API_KEY: str = ""
+    KIPPS_CRM_SYNC_WEBHOOK_URL: str = ""
+    KIPPS_FOLLOWUP_WEBHOOK_URL: str = ""
+    KIPPS_VOICE_WEBHOOK_URL: str = ""
+    KIPPS_VOICE_ENABLED: bool = False
+    KIPPS_MAX_DAILY_LIVE_CALLS: int = 50
+    LLM_MODE: Literal["mock", "live"] = "mock"
+    LLM_MODELS: str = "gemini/gemini-2.5-flash,openai/gpt-4o-mini"
+    GEMINI_API_KEY: str = ""
+    OPENAI_API_KEY: str = ""
+    GROQ_API_KEY: str = ""
+    BUSINESS_CONFIG_PATH: str = "config/business_config.json"
+
+    @field_validator("KIPPS_MODE", "LLM_MODE", mode="before")
+    @classmethod
+    def _normalize_mode(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @property
+    def llm_models_list(self) -> list[str]:
+        return [m.strip() for m in self.LLM_MODELS.split(",") if m.strip()]
+
+    @property
+    def is_sqlite(self) -> bool:
+        return self.DATABASE_URL.strip().lower().startswith("sqlite")
+
+
+class CatalogueItem(BaseModel):
+    """Single SKU entry in the business catalogue."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    sku: str
+    name: str
+    category: str
+    unit_price_inr: Decimal = Field(ge=0)
+    stock_qty: int = Field(ge=0)
+    bulk_min_qty: int = Field(ge=1)
+    bulk_discount_pct: float = Field(ge=0.0, le=100.0)
+    lead_time_days: int = Field(ge=0)
+
+
+class SampleOrder(BaseModel):
+    """Seeded sample order entry for order status lookups."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    order_id: str
+    phone: str
+    product: str
+    status: str
+    eta: str
+    amount_inr: int
+    payment_status: str
+
+
+class BusinessConfig(BaseModel):
+    """Industry-agnostic business configuration loaded from JSON."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    business_name: str
+    industry: str
+    city: str
+    currency: str = "INR"
+    max_auto_discount_pct: float = 10.0
+    high_value_threshold_inr: int = 100000
+    confidence_escalation_threshold: float = 0.70
+    supported_languages: list[str] = Field(default_factory=lambda: ["en", "hi", "mr"])
+    catalogue: list[CatalogueItem]
+    appointment_slots: list[str]
+    sample_orders: list[SampleOrder]
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application Settings."""
+    return Settings()
+
+
+def load_business_config(
+    config_path: Optional[Union[str, Path]] = None,
+) -> BusinessConfig:
+    """Load and validate BusinessConfig JSON from disk."""
+    raw_path = Path(config_path) if config_path is not None else Path(get_settings().BUSINESS_CONFIG_PATH)
+    resolved = raw_path
+    if not resolved.is_absolute() and not resolved.exists():
+        repo_root = Path(__file__).resolve().parents[2]
+        candidate = repo_root / raw_path
+        if candidate.exists():
+            resolved = candidate
+        elif config_path is None:
+            resolved = repo_root / "config" / "business_config.json"
+
+    content = resolved.read_text(encoding="utf-8")
+    return BusinessConfig.model_validate_json(content)
