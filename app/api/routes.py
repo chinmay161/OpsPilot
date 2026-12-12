@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hmac
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional, Union
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -17,17 +18,45 @@ from app.core.config import get_settings
 from app.db.models import ContactMirror, Conversation, FollowUp
 from app.db.session import get_db, normalize_phone
 from app.graph.workflow import _to_json_safe, get_workflow_mermaid, run_opspilot_turn
-from app.integrations.kipps_client import get_kipps_client
+from app.integrations.kipps_client import get_kipps_client, get_today_live_call_count
 from app.models.schemas import InboundMessageEvent, KippsContact, LeadStage
 from app.services.business_actions import BusinessActionsService
 from app.services.followup_service import FollowUpService, _serialize_followup
 
-router = APIRouter(prefix="/api/v1")
+
+def verify_api_key(
+    x_opspilot_key: Optional[str] = Header(default=None, alias="X-OpsPilot-Key"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> None:
+    """Enforce optional OPSPILOT_API_KEY via X-OpsPilot-Key or Authorization: Bearer."""
+    expected = get_settings().opspilot_api_key
+    if not expected:
+        return
+
+    bearer_token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer_token = authorization[7:].strip()
+
+    provided = (x_opspilot_key or "").strip() or bearer_token
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing OpsPilot API key",
+        )
 
 
-class OpsProcessRequest(InboundMessageEvent):
-    """Inbound message payload with optional send_via_kipps toggle."""
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(verify_api_key)])
 
+
+class OpsProcessRequest(BaseModel):
+    """Inbound message payload accepting full InboundMessageEvent or minimal Kipps API Function payloads."""
+
+    message_id: Optional[str] = None
+    phone: str
+    sender_name: Optional[str] = None
+    text: str
+    timestamp: Optional[datetime] = None
+    channel: str = "whatsapp"
     send_via_kipps: Optional[bool] = None
 
 
@@ -138,11 +167,11 @@ def process_ops_message(
         payload.send_via_kipps if payload.send_via_kipps is not None else send_via_kipps
     )
     event = InboundMessageEvent(
-        message_id=payload.message_id,
+        message_id=(payload.message_id or "").strip() or f"ops_{uuid4().hex[:12]}",
         phone=payload.phone,
         sender_name=payload.sender_name,
         text=payload.text,
-        timestamp=payload.timestamp,
+        timestamp=payload.timestamp or datetime.now(timezone.utc),
         channel=payload.channel,
     )
     settings = get_settings()
@@ -475,3 +504,37 @@ def kipps_voice_outcome_webhook(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _to_json_safe(result)
+
+
+@router.get("/kipps/status")
+def kipps_status(
+    verify: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return Kipps integration mode, daily live credit usage, webhook flags, and optional credential check."""
+    settings = get_settings()
+    used = get_today_live_call_count(db)
+    cap = settings.KIPPS_MAX_DAILY_LIVE_CALLS
+
+    credentials_check: Optional[dict[str, Any]] = None
+    if verify:
+        kipps_client = get_kipps_client(db, settings=settings)
+        try:
+            credentials_check = kipps_client.verify_credentials()
+        except Exception as exc:
+            credentials_check = {"status": "error", "detail": str(exc)}
+
+    return {
+        "kipps_mode": settings.KIPPS_MODE,
+        "voice_enabled": settings.KIPPS_VOICE_ENABLED,
+        "daily_live_calls_used": used,
+        "daily_live_calls_cap": cap,
+        "remaining_live_calls": max(0, cap - used),
+        "webhooks_configured": {
+            "crm_sync": bool(settings.KIPPS_CRM_SYNC_WEBHOOK_URL.strip()),
+            "followup": bool(settings.KIPPS_FOLLOWUP_WEBHOOK_URL.strip()),
+            "voice": bool(settings.KIPPS_VOICE_WEBHOOK_URL.strip()),
+            "handoff": bool(settings.KIPPS_HANDOFF_WEBHOOK_URL.strip()),
+        },
+        "credentials_check": credentials_check,
+    }
