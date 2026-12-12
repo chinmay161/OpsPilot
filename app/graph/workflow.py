@@ -1,0 +1,1170 @@
+"""LangGraph stateful workflow orchestration for OpsPilot Phase 2."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from datetime import datetime, timezone
+from decimal import Decimal
+from enum import Enum
+from typing import Any, Optional
+from uuid import uuid4
+
+from langgraph.graph import END, StateGraph
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import BusinessConfig, Settings, get_settings, load_business_config
+from app.db.models import Conversation, ProcessedMessage, Quotation
+from app.db.session import normalize_phone
+from app.graph.state import OpsPilotState
+from app.integrations.kipps_client import KippsClient, get_kipps_client
+from app.models.schemas import (
+    ConversationSummary,
+    InboundMessageEvent,
+    Intent,
+    KippsContact,
+    LeadStage,
+    Priority,
+    QualificationResult,
+)
+from app.services.business_actions import BusinessActionsService
+from app.services.llm_client import LLMClient
+
+_ACTIONABLE_INTENTS = frozenset(
+    {
+        Intent.PRODUCT_ENQUIRY.value,
+        Intent.INVENTORY_ENQUIRY.value,
+        Intent.BULK_PURCHASE.value,
+        Intent.APPOINTMENT_BOOKING.value,
+        Intent.ORDER_STATUS.value,
+        Intent.PAYMENT_ENQUIRY.value,
+        Intent.DISCOUNT_REQUEST.value,
+    }
+)
+
+_STAGE_RANK: dict[str, int] = {
+    LeadStage.NEW_LEAD.value: 0,
+    LeadStage.QUALIFIED.value: 1,
+    LeadStage.QUOTATION_SENT.value: 2,
+    LeadStage.NEGOTIATION.value: 3,
+    LeadStage.WON.value: 4,
+    LeadStage.LOST.value: 4,
+}
+
+_PRODUCT_SYNONYMS: dict[str, str] = {
+    "ergonomic": "chair",
+    "chairs": "chair",
+    "seating": "chair",
+    "कुर्सी": "chair",
+    "कुर्सियां": "chair",
+    "खुर्ची": "chair",
+    "खुर्च्या": "chair",
+    "standing": "desk",
+    "sit-stand": "desk",
+    "desks": "desk",
+    "motorized": "desk",
+    "डेस्क": "desk",
+    "conference": "table",
+    "tables": "table",
+    "टेबल": "table",
+    "lounge": "sofa",
+    "reception": "sofa",
+    "sofas": "sofa",
+    "सोफा": "sofa",
+    "modular": "workstation",
+    "cluster": "workstation",
+    "workstations": "workstation",
+    "storage": "cabinet",
+    "cabinets": "cabinet",
+}
+
+_EXPLICIT_ESCALATION_PHRASES = (
+    "human",
+    "manager",
+    "owner",
+    "representative",
+    "escalate",
+    "talk to someone",
+    "speak to someone",
+    "talk to a person",
+    "speak to a person",
+    "customer support",
+    "मैनेजर",
+    "इंसान",
+    "व्यवस्थापक",
+)
+
+_ORDER_CONFIRM_PHRASES = (
+    "confirm order",
+    "confirm the order",
+    "order confirmed",
+    "place the order",
+    "payment done",
+    "i have paid",
+    "already paid",
+)
+
+
+def _to_json_safe(value: Any) -> Any:
+    """Recursively convert Decimal, Enum, datetime, and BaseModel into JSON-safe primitives."""
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, BaseModel):
+        return _to_json_safe(value.model_dump(mode="json"))
+    if isinstance(value, dict):
+        return {str(k): _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_json_safe(v) for v in value]
+    return value
+
+
+def _append_trace(
+    state: OpsPilotState,
+    node: str,
+    start_ts: float,
+    status: str,
+    detail: str,
+) -> list[dict[str, Any]]:
+    duration_ms = round((time.perf_counter() - start_ts) * 1000.0, 2)
+    trace = list(state.get("trace") or [])
+    trace.append(
+        {
+            "node": node,
+            "status": status,
+            "duration_ms": duration_ms,
+            "detail": detail,
+        }
+    )
+    return trace
+
+
+def _prioritize_name_matches(
+    matches: list[dict[str, Any]], term: str
+) -> list[dict[str, Any]]:
+    t = term.strip().lower()
+    if not t or len(matches) <= 1:
+        return matches
+    exact_or_name = [
+        m
+        for m in matches
+        if t in str(m.get("sku", "")).lower() or t in str(m.get("name", "")).lower()
+    ]
+    others = [m for m in matches if m not in exact_or_name]
+    return [*exact_or_name, *others]
+
+
+def _resolve_catalogue_matches(
+    business_actions: BusinessActionsService,
+    query: str,
+    fallback_text: str = "",
+) -> list[dict[str, Any]]:
+    """Look up catalogue items cleanly using direct match, then token/synonym fallback."""
+    cleaned = (query or "").strip()
+    if cleaned:
+        direct = business_actions.lookup_inventory(cleaned)
+        if direct:
+            return _prioritize_name_matches(direct, cleaned)
+
+        tokens = re.findall(r"[a-zA-Z0-9\-\u0900-\u097f]+", cleaned.lower())
+        for tok in tokens:
+            mapped = _PRODUCT_SYNONYMS.get(tok, tok)
+            if len(mapped) < 3:
+                continue
+            matches = business_actions.lookup_inventory(mapped)
+            if matches:
+                return _prioritize_name_matches(matches, mapped)
+
+    if fallback_text:
+        tokens = re.findall(r"[a-zA-Z0-9\-\u0900-\u097f]+", fallback_text.lower())
+        for tok in tokens:
+            mapped = _PRODUCT_SYNONYMS.get(tok, tok)
+            if len(mapped) < 3:
+                continue
+            matches = business_actions.lookup_inventory(mapped)
+            if matches:
+                return _prioritize_name_matches(matches, mapped)
+
+    return []
+
+
+def _extract_product_names(
+    business_result: dict[str, Any],
+    contact_dict: dict[str, Any],
+) -> list[str]:
+    names: list[str] = []
+    if business_result.get("product_name"):
+        names.append(str(business_result["product_name"]))
+    for item in business_result.get("items") or []:
+        if isinstance(item, dict) and item.get("name"):
+            names.append(str(item["name"]))
+    for item in business_result.get("matching_items") or []:
+        if isinstance(item, dict) and item.get("name"):
+            names.append(str(item["name"]))
+    order = business_result.get("order")
+    if isinstance(order, dict) and order.get("product"):
+        names.append(str(order["product"]))
+    if not names and contact_dict.get("interested_product"):
+        names.append(str(contact_dict["interested_product"]))
+    return list(dict.fromkeys(names))
+
+
+def _build_conversation_summary(state: OpsPilotState) -> ConversationSummary:
+    """Deterministically build an English ConversationSummary from workflow state."""
+    qual = state.get("qualification") or {}
+    contact = state.get("contact") or {}
+    action_res = state.get("business_action_result") or {}
+    actions_taken = list(state.get("actions_taken") or [])
+    escalated = bool(state.get("escalated"))
+    escalation_reason = state.get("escalation_reason")
+    event = state.get("event") or {}
+    text_lower = str(event.get("text") or "").lower()
+
+    intent_raw = qual.get("intent") or Intent.PRODUCT_ENQUIRY.value
+    try:
+        intent = Intent(intent_raw)
+    except ValueError:
+        intent = Intent.PRODUCT_ENQUIRY
+
+    stage_raw = state.get("new_stage") or contact.get("stage") or LeadStage.NEW_LEAD.value
+    try:
+        current_stage = LeadStage(stage_raw)
+    except ValueError:
+        current_stage = LeadStage.NEW_LEAD
+
+    budget_inr = qual.get("budget_inr")
+    if budget_inr is None:
+        budget_inr = contact.get("budget_inr")
+    if budget_inr is None and action_res.get("total_inr") is not None:
+        budget_inr = int(round(float(action_res["total_inr"])))
+
+    products = _extract_product_names(action_res, contact)
+    lead_score = int(qual.get("lead_score") or contact.get("lead_score") or 50)
+
+    if any(w in text_lower for w in ("complaint", "damaged", "angry", "issue", "urgent")):
+        sentiment = "negative"
+    elif intent in (
+        Intent.BULK_PURCHASE,
+        Intent.APPOINTMENT_BOOKING,
+        Intent.PAYMENT_ENQUIRY,
+        Intent.DISCOUNT_REQUEST,
+        Intent.PRODUCT_ENQUIRY,
+    ):
+        sentiment = "positive"
+    else:
+        sentiment = "neutral"
+
+    if escalated:
+        next_best_action = f"Human review required: {escalation_reason or 'escalated enquiry'}"
+    elif action_res.get("quote_id"):
+        next_best_action = f"Follow up on quotation {action_res['quote_id']} and share payment link on confirmation."
+    elif action_res.get("appointment_id"):
+        next_best_action = f"Prepare showroom demo for {action_res.get('slot', 'scheduled slot')}."
+    elif action_res.get("payment_url"):
+        next_best_action = f"Monitor payment receipt for {action_res.get('reference_id', 'order')}."
+    else:
+        next_best_action = str(qual.get("next_best_action") or "Follow up with customer on requirements.")
+
+    phone = state.get("normalized_phone") or contact.get("phone") or event.get("phone", "")
+    name = contact.get("name") or event.get("sender_name") or "Customer"
+    lang = str(qual.get("language") or "en").upper()
+    prod_str = ", ".join(products) if products else "general furniture enquiry"
+    budget_str = f"Budget/Value: INR {budget_inr:,}." if budget_inr else "Budget not specified."
+    quote_str = (
+        f" Quote {action_res['quote_id']} (Total INR {action_res.get('total_inr')})."
+        if action_res.get("quote_id")
+        else ""
+    )
+    esc_str = f" ESCALATED ({escalation_reason})." if escalated else ""
+
+    owner_brief = (
+        f"{name} ({phone}, {lang}) | Intent: {intent.value} | Stage: {current_stage.value} | "
+        f"Products: {prod_str}. {budget_str}{quote_str}{esc_str}"
+    ).strip()
+
+    return ConversationSummary(
+        intent=intent,
+        budget_inr=budget_inr,
+        products=products,
+        actions_taken=actions_taken,
+        lead_score=max(0, min(100, lead_score)),
+        next_best_action=next_best_action,
+        current_stage=current_stage,
+        sentiment=sentiment,
+        owner_brief=owner_brief,
+    )
+
+
+def build_opspilot_graph(
+    db: Optional[Session],
+    kipps_client: Optional[KippsClient] = None,
+    llm_client: Optional[LLMClient] = None,
+    business_config: Optional[BusinessConfig] = None,
+    settings: Optional[Settings] = None,
+):
+    """Build and compile the OpsPilot LangGraph StateGraph."""
+    cfg_settings = settings or get_settings()
+    biz_cfg = business_config or load_business_config()
+    llm = llm_client or LLMClient(settings=cfg_settings)
+
+    def _get_kipps() -> KippsClient:
+        if kipps_client is not None:
+            return kipps_client
+        if db is None:
+            raise RuntimeError("Database session is required when kipps_client is not supplied")
+        return get_kipps_client(db, settings=cfg_settings)
+
+    def _get_actions() -> BusinessActionsService:
+        if db is None:
+            raise RuntimeError("Database session is required for BusinessActionsService")
+        return BusinessActionsService(db, business_config=biz_cfg)
+
+    def receive_message(state: OpsPilotState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        assert db is not None, "Database session is required to execute workflow"
+        event = InboundMessageEvent.model_validate(state["event"])
+        norm_phone = normalize_phone(event.phone)
+
+        existing_msg = db.get(ProcessedMessage, event.message_id)
+        if existing_msg is not None:
+            trace = _append_trace(
+                state,
+                "receive_message",
+                t0,
+                "duplicate",
+                f"Duplicate message_id {event.message_id} ignored",
+            )
+            return {
+                "normalized_phone": norm_phone,
+                "duplicate_ignored": True,
+                "actions_taken": [],
+                "tags_to_apply": [],
+                "escalated": False,
+                "escalation_reason": None,
+                "reply_text": "",
+                "kipps_agent_directives": {
+                    "should_assign_human": False,
+                    "tags_to_apply": [],
+                    "owner_notification_text": None,
+                },
+                "trace": trace,
+            }
+
+        conv = db.scalar(
+            select(Conversation)
+            .where(Conversation.phone == norm_phone)
+            .order_by(Conversation.updated_at.desc())
+        )
+        history: list[dict[str, Any]] = []
+        if conv is not None:
+            try:
+                loaded_hist = json.loads(conv.messages_json or "[]")
+                if isinstance(loaded_hist, list):
+                    history = loaded_hist
+            except json.JSONDecodeError:
+                history = []
+
+        trace = _append_trace(
+            state,
+            "receive_message",
+            t0,
+            "ok",
+            f"Normalized {norm_phone}; loaded {len(history)} prior messages",
+        )
+        return {
+            "normalized_phone": norm_phone,
+            "duplicate_ignored": False,
+            "history": history,
+            "actions_taken": [],
+            "tags_to_apply": [],
+            "escalated": False,
+            "escalation_reason": None,
+            "business_action_result": {},
+            "trace": trace,
+        }
+
+    def route_after_receive(state: OpsPilotState) -> str:
+        if state.get("duplicate_ignored"):
+            return END
+        return "load_contact"
+
+    def load_contact(state: OpsPilotState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        kipps = _get_kipps()
+        norm_phone = state["normalized_phone"]
+        event = state["event"]
+        sender_name = event.get("sender_name")
+
+        existing = kipps.get_contact_by_phone(norm_phone)
+        if existing is None:
+            new_contact_kwargs: dict[str, Any] = {
+                "phone": norm_phone,
+                "stage": LeadStage.NEW_LEAD,
+            }
+            if sender_name:
+                new_contact_kwargs["name"] = sender_name
+            contact = kipps.upsert_contact(KippsContact(**new_contact_kwargs))
+            is_returning = False
+            detail = f"Created new contact {contact.contact_id} ({norm_phone})"
+        else:
+            contact = existing
+            is_returning = True
+            detail = f"Loaded returning contact {contact.contact_id} (stage={contact.stage.value})"
+
+        trace = _append_trace(state, "load_contact", t0, "ok", detail)
+        return {
+            "contact": contact.model_dump(mode="json"),
+            "is_returning_customer": is_returning,
+            "trace": trace,
+        }
+
+    def analyze_and_qualify(state: OpsPilotState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        event = state["event"]
+        msg_text = str(event.get("text") or "")
+        history = state.get("history") or []
+
+        catalogue_lines = [
+            f"- {item.sku}: {item.name} ({item.category}) | INR {item.unit_price_inr} | "
+            f"stock={item.stock_qty} | bulk>={item.bulk_min_qty} ({item.bulk_discount_pct}% off)"
+            for item in biz_cfg.catalogue
+        ]
+        history_lines = [
+            f"{turn.get('role', 'user')}: {turn.get('text', '')}"
+            for turn in history[-8:]
+            if isinstance(turn, dict)
+        ]
+
+        system_prompt = (
+            f"You are the qualification engine for {biz_cfg.business_name} ({biz_cfg.industry}, {biz_cfg.city}).\n"
+            "Classify customer intent, extract entities (sku, product, quantity, budget_inr, discount_pct, "
+            "order_id, preferred_slot, city, order_confirmed), detect language ('en', 'hi', or 'mr'), "
+            "and assess lead_score (0-100) and confidence (0.0-1.0)."
+        )
+        user_prompt = (
+            "Catalogue:\n"
+            + "\n".join(catalogue_lines)
+            + "\n---\nConversation history:\n"
+            + ("\n".join(history_lines) if history_lines else "(none)")
+            + "\n---\nCurrent customer message:\n"
+            + msg_text
+        )
+
+        qual = llm.complete_json(system_prompt, user_prompt, QualificationResult)
+
+        # Deterministic post-LLM guardrails
+        clamped_confidence = max(0.0, min(1.0, float(qual.confidence)))
+        clamped_score = max(0, min(100, int(qual.lead_score)))
+        lang = qual.language.lower().strip() if qual.language else "en"
+        if lang not in ("en", "hi", "mr"):
+            lang = "en"
+
+        entities = dict(qual.extracted_entities or {})
+        budget_inr = qual.budget_inr
+        if budget_inr is None and isinstance(entities.get("budget_inr"), (int, float)):
+            budget_inr = int(entities["budget_inr"])
+
+        priority = qual.priority
+        if (
+            budget_inr is not None and budget_inr >= biz_cfg.high_value_threshold_inr
+        ) or qual.intent == Intent.BULK_PURCHASE:
+            priority = Priority.HIGH
+
+        escalation_reasons: list[str] = []
+        if qual.escalation_reason:
+            escalation_reasons.append(qual.escalation_reason)
+
+        if clamped_confidence < biz_cfg.confidence_escalation_threshold:
+            reason = (
+                f"Low confidence ({clamped_confidence:.2f} < "
+                f"{biz_cfg.confidence_escalation_threshold:.2f})"
+            )
+            if reason not in escalation_reasons:
+                escalation_reasons.append(reason)
+
+        raw_disc = entities.get("discount_pct")
+        try:
+            discount_pct = float(raw_disc) if raw_disc is not None else 0.0
+        except (TypeError, ValueError):
+            discount_pct = 0.0
+        if discount_pct > biz_cfg.max_auto_discount_pct:
+            reason = (
+                f"Requested discount {discount_pct}% exceeds auto-approval limit "
+                f"({biz_cfg.max_auto_discount_pct}%)"
+            )
+            if reason not in escalation_reasons:
+                escalation_reasons.append(reason)
+
+        msg_lower = msg_text.lower()
+        explicit_human_req = any(phrase in msg_lower for phrase in _EXPLICIT_ESCALATION_PHRASES)
+        if explicit_human_req and not escalation_reasons:
+            escalation_reasons.append("Customer explicitly requested human/manager escalation")
+
+        needs_escalation = bool(
+            qual.needs_escalation
+            or clamped_confidence < biz_cfg.confidence_escalation_threshold
+            or discount_pct > biz_cfg.max_auto_discount_pct
+            or explicit_human_req
+        )
+        final_reason = "; ".join(dict.fromkeys(escalation_reasons)) if needs_escalation else None
+
+        normalized_qual = qual.model_copy(
+            update={
+                "language": lang,
+                "budget_inr": budget_inr,
+                "priority": priority,
+                "confidence": clamped_confidence,
+                "lead_score": clamped_score,
+                "needs_escalation": needs_escalation,
+                "escalation_reason": final_reason,
+                "extracted_entities": entities,
+            }
+        )
+
+        trace = _append_trace(
+            state,
+            "analyze_and_qualify",
+            t0,
+            "escalated" if needs_escalation else "ok",
+            f"intent={normalized_qual.intent.value}, lang={lang}, conf={clamped_confidence:.2f}, score={clamped_score}",
+        )
+        return {
+            "qualification": normalized_qual.model_dump(mode="json"),
+            "selected_workflow": normalized_qual.intent.value,
+            "escalated": bool(state.get("escalated") or needs_escalation),
+            "escalation_reason": final_reason or state.get("escalation_reason"),
+            "trace": trace,
+        }
+
+    def route_after_qualification(state: OpsPilotState) -> str:
+        qual = state.get("qualification") or {}
+        intent = qual.get("intent", "")
+        if intent in _ACTIONABLE_INTENTS:
+            return "execute_business_action"
+        return "crm_update"
+
+    def execute_business_action(state: OpsPilotState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        actions_svc = _get_actions()
+        assert db is not None
+        norm_phone = state["normalized_phone"]
+        qual = state.get("qualification") or {}
+        entities = qual.get("extracted_entities") or {}
+        intent = qual.get("intent", Intent.PRODUCT_ENQUIRY.value)
+        msg_text = str((state.get("event") or {}).get("text") or "")
+
+        actions_taken = list(state.get("actions_taken") or [])
+        escalated = bool(state.get("escalated"))
+        escalation_reason = state.get("escalation_reason")
+        result: dict[str, Any] = {}
+
+        if intent in (Intent.PRODUCT_ENQUIRY.value, Intent.INVENTORY_ENQUIRY.value):
+            query = str(
+                entities.get("sku")
+                or entities.get("product")
+                or entities.get("product_query")
+                or entities.get("query")
+                or ""
+            )
+            items = _resolve_catalogue_matches(actions_svc, query, fallback_text=msg_text)
+            if not items and not query.strip():
+                items = actions_svc.lookup_inventory("")
+            result = {
+                "action": "inventory_lookup",
+                "query": query,
+                "items": _to_json_safe(items),
+            }
+            actions_taken.append("inventory_lookup")
+
+        elif intent in (Intent.BULK_PURCHASE.value, Intent.DISCOUNT_REQUEST.value):
+            sku_raw = str(entities.get("sku") or "").strip()
+            product_query = str(
+                entities.get("product")
+                or entities.get("product_query")
+                or (state.get("contact") or {}).get("interested_product")
+                or ""
+            )
+
+            resolved_sku = ""
+            matching_items: list[dict[str, Any]] = []
+            if sku_raw:
+                matching_items = actions_svc.lookup_inventory(sku_raw)
+                if matching_items:
+                    resolved_sku = matching_items[0]["sku"]
+
+            if not resolved_sku:
+                matching_items = _resolve_catalogue_matches(
+                    actions_svc, product_query, fallback_text=msg_text
+                )
+                if matching_items:
+                    resolved_sku = matching_items[0]["sku"]
+
+            raw_qty = entities.get("quantity")
+            qty = int(raw_qty) if isinstance(raw_qty, (int, float)) and int(raw_qty) > 0 else None
+            raw_disc = entities.get("discount_pct")
+            try:
+                req_discount = float(raw_disc) if raw_disc is not None else 0.0
+            except (TypeError, ValueError):
+                req_discount = 0.0
+
+            if resolved_sku and qty is not None:
+                quote = actions_svc.generate_quotation(
+                    phone=norm_phone,
+                    sku=resolved_sku,
+                    quantity=qty,
+                    requested_discount_pct=req_discount,
+                )
+                result = _to_json_safe(quote)
+                actions_taken.append(f"quotation_generated:{quote['quote_id']}")
+                if quote.get("requires_approval"):
+                    escalated = True
+                    reason = "Requested discount exceeds auto-approval limit"
+                    if escalation_reason:
+                        if reason not in escalation_reason:
+                            escalation_reason = f"{escalation_reason}; {reason}"
+                    else:
+                        escalation_reason = reason
+            else:
+                missing_fields: list[str] = []
+                if not resolved_sku:
+                    missing_fields.append("sku")
+                if qty is None:
+                    missing_fields.append("quantity")
+                if not matching_items:
+                    matching_items = actions_svc.lookup_inventory("")
+                result = {
+                    "action": "quotation_needs_details",
+                    "missing_fields": missing_fields,
+                    "matching_items": _to_json_safe(matching_items),
+                    "requested_discount_pct": req_discount,
+                }
+                actions_taken.append("quotation_needs_details")
+                if req_discount > biz_cfg.max_auto_discount_pct:
+                    escalated = True
+                    reason = "Requested discount exceeds auto-approval limit"
+                    if escalation_reason:
+                        if reason not in escalation_reason:
+                            escalation_reason = f"{escalation_reason}; {reason}"
+                    else:
+                        escalation_reason = reason
+
+        elif intent == Intent.APPOINTMENT_BOOKING.value:
+            slot = str(entities.get("preferred_slot") or "").strip()
+            if not slot:
+                # Check if message directly contains one of the configured slots
+                for cfg_slot in biz_cfg.appointment_slots:
+                    if cfg_slot.lower() in msg_text.lower():
+                        slot = cfg_slot
+                        break
+
+            if slot:
+                purpose = str(
+                    entities.get("purpose") or "Showroom Visit & Product Consultation"
+                )
+                apt = actions_svc.book_appointment(
+                    phone=norm_phone,
+                    preferred_slot=slot,
+                    purpose=purpose,
+                )
+                result = _to_json_safe(apt)
+                actions_taken.append("appointment_booked")
+            else:
+                result = {
+                    "action": "appointment_slots_offered",
+                    "available_slots": list(biz_cfg.appointment_slots),
+                    "missing_fields": ["preferred_slot"],
+                }
+                actions_taken.append("appointment_slots_offered")
+
+        elif intent == Intent.ORDER_STATUS.value:
+            order_id = entities.get("order_id")
+            order_res = actions_svc.lookup_order(
+                phone=norm_phone,
+                order_id=str(order_id) if order_id else None,
+            )
+            result = _to_json_safe(order_res)
+            actions_taken.append("order_lookup")
+
+        elif intent == Intent.PAYMENT_ENQUIRY.value:
+            latest_quote = db.scalar(
+                select(Quotation)
+                .where(Quotation.phone == norm_phone)
+                .order_by(Quotation.created_at.desc())
+            )
+            if latest_quote is not None:
+                pay_res = actions_svc.generate_payment_link(
+                    phone=norm_phone,
+                    amount_inr=latest_quote.total_inr,
+                    reference_id=latest_quote.quote_id,
+                )
+                result = _to_json_safe(pay_res)
+                actions_taken.append("payment_link_generated")
+            else:
+                order_res = actions_svc.lookup_order(phone=norm_phone)
+                pending_order = next(
+                    (
+                        o
+                        for o in (order_res.get("orders") or [])
+                        if o.get("payment_status") != "PAID"
+                    ),
+                    None,
+                )
+                if pending_order is not None:
+                    pay_res = actions_svc.generate_payment_link(
+                        phone=norm_phone,
+                        amount_inr=int(pending_order["amount_inr"]),
+                        reference_id=str(pending_order["order_id"]),
+                    )
+                    result = _to_json_safe(pay_res)
+                    actions_taken.append("payment_link_generated")
+                else:
+                    result = {
+                        "action": "payment_link_unavailable",
+                        "found": False,
+                        "reason": "No open quotation or pending order found for this phone number.",
+                    }
+                    actions_taken.append("payment_lookup_empty")
+
+        trace = _append_trace(
+            state,
+            "execute_business_action",
+            t0,
+            "escalated" if escalated else "ok",
+            f"intent={intent}, actions={actions_taken}",
+        )
+        return {
+            "business_action_result": result,
+            "actions_taken": actions_taken,
+            "escalated": escalated,
+            "escalation_reason": escalation_reason,
+            "trace": trace,
+        }
+
+    def crm_update(state: OpsPilotState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        kipps = _get_kipps()
+        norm_phone = state["normalized_phone"]
+        contact_dict = dict(state.get("contact") or {})
+        qual = state.get("qualification") or {}
+        entities = qual.get("extracted_entities") or {}
+        action_res = state.get("business_action_result") or {}
+        actions_taken = list(state.get("actions_taken") or [])
+        escalated = bool(state.get("escalated"))
+        is_returning = bool(state.get("is_returning_customer"))
+
+        intent = qual.get("intent", Intent.PRODUCT_ENQUIRY.value)
+        secondary_intents = qual.get("secondary_intents") or []
+        lead_score = int(qual.get("lead_score") or contact_dict.get("lead_score") or 50)
+        budget_inr = qual.get("budget_inr")
+        if budget_inr is None:
+            budget_inr = contact_dict.get("budget_inr")
+        quote_total = action_res.get("total_inr")
+
+        current_stage = str(contact_dict.get("stage") or LeadStage.NEW_LEAD.value)
+        msg_lower = str((state.get("event") or {}).get("text") or "").lower()
+        order_confirmed = bool(entities.get("order_confirmed")) or any(
+            phrase in msg_lower for phrase in _ORDER_CONFIRM_PHRASES
+        )
+
+        # Determine non-regressive target stage
+        target_stage = current_stage
+        if order_confirmed:
+            target_stage = LeadStage.WON.value
+        elif intent == Intent.DISCOUNT_REQUEST.value or bool(action_res.get("requires_approval")):
+            if _STAGE_RANK.get(current_stage, 0) < _STAGE_RANK[LeadStage.WON.value]:
+                target_stage = LeadStage.NEGOTIATION.value
+        elif action_res.get("quote_id"):
+            if _STAGE_RANK.get(current_stage, 0) < _STAGE_RANK[LeadStage.QUOTATION_SENT.value]:
+                target_stage = LeadStage.QUOTATION_SENT.value
+        elif current_stage == LeadStage.NEW_LEAD.value and (
+            lead_score >= 50
+            or bool(entities.get("product"))
+            or bool(entities.get("sku"))
+            or budget_inr is not None
+            or bool(action_res.get("appointment_id"))
+            or bool(action_res.get("found"))
+            or bool(action_res.get("items"))
+        ):
+            target_stage = LeadStage.QUALIFIED.value
+
+        # Deterministic CRM tags
+        tags: list[str] = []
+        high_val_threshold = biz_cfg.high_value_threshold_inr
+        if (
+            lead_score >= 80
+            or (budget_inr is not None and budget_inr >= high_val_threshold)
+            or (quote_total is not None and float(quote_total) >= high_val_threshold)
+        ):
+            tags.append("Hot Lead")
+
+        if is_returning:
+            tags.append("Returning Customer")
+
+        qty_val = entities.get("quantity")
+        bulk_triggered = (
+            intent == Intent.BULK_PURCHASE.value
+            or Intent.BULK_PURCHASE.value in secondary_intents
+            or (isinstance(qty_val, int) and qty_val >= 5)
+        )
+        if bulk_triggered:
+            tags.append("Bulk Order")
+
+        raw_disc = entities.get("discount_pct")
+        try:
+            req_disc = float(raw_disc) if raw_disc is not None else 0.0
+        except (TypeError, ValueError):
+            req_disc = 0.0
+        if intent == Intent.DISCOUNT_REQUEST.value or req_disc > 0:
+            tags.append("Discount Requested")
+
+        if "payment_link_generated" in actions_taken:
+            tags.append("Payment Pending")
+
+        if "appointment_booked" in actions_taken:
+            tags.append("Appointment Booked")
+
+        if escalated:
+            tags.append("Needs Human Review")
+
+        lang_code = str(qual.get("language") or "en").upper()
+        if lang_code not in ("EN", "HI", "MR"):
+            lang_code = "EN"
+        tags.append(f"Lang:{lang_code}")
+
+        # Merge contact attributes without clobbering existing fields with None
+        upsert_payload: dict[str, Any] = {
+            "phone": norm_phone,
+            "lead_score": max(lead_score, int(contact_dict.get("lead_score") or 0)),
+            "priority": Priority(qual.get("priority") or contact_dict.get("priority") or Priority.MEDIUM.value),
+        }
+        sender_name = (state.get("event") or {}).get("sender_name") or contact_dict.get("name")
+        if sender_name:
+            upsert_payload["name"] = sender_name
+        if entities.get("city"):
+            upsert_payload["city"] = str(entities["city"])
+        if entities.get("business"):
+            upsert_payload["business"] = str(entities["business"])
+        if budget_inr is not None:
+            upsert_payload["budget_inr"] = int(budget_inr)
+
+        product_names = _extract_product_names(action_res, contact_dict)
+        if product_names:
+            upsert_payload["interested_product"] = product_names[0]
+        elif entities.get("product"):
+            upsert_payload["interested_product"] = str(entities["product"])
+
+        kipps.upsert_contact(KippsContact(**upsert_payload))
+
+        custom_fields: dict[str, Any] = {"last_intent": intent, "last_language": lang_code.lower()}
+        if action_res.get("quote_id"):
+            custom_fields["last_quote_id"] = action_res["quote_id"]
+            custom_fields["last_quote_total_inr"] = action_res.get("total_inr")
+
+        updated_contact = kipps.update_stage_and_tags(
+            phone=norm_phone,
+            stage=LeadStage(target_stage),
+            add_tags=tags,
+            custom_fields=custom_fields,
+        )
+
+        trace = _append_trace(
+            state,
+            "crm_update",
+            t0,
+            "ok",
+            f"stage={target_stage}, tags={tags}",
+        )
+        return {
+            "contact": updated_contact.model_dump(mode="json"),
+            "new_stage": target_stage,
+            "tags_to_apply": tags,
+            "trace": trace,
+        }
+
+    def route_after_crm(state: OpsPilotState) -> str:
+        if state.get("escalated"):
+            return "handle_escalation"
+        return "generate_summary"
+
+    def handle_escalation(state: OpsPilotState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        kipps = _get_kipps()
+        norm_phone = state["normalized_phone"]
+        actions_taken = list(state.get("actions_taken") or [])
+        if "human_handoff_triggered" not in actions_taken:
+            actions_taken.append("human_handoff_triggered")
+
+        interim_state: OpsPilotState = {**state, "actions_taken": actions_taken}
+        summary_obj = _build_conversation_summary(interim_state)
+        kipps.handoff_to_human(norm_phone, summary_obj)
+
+        trace = _append_trace(
+            state,
+            "handle_escalation",
+            t0,
+            "escalated",
+            f"Human handoff triggered ({state.get('escalation_reason')})",
+        )
+        return {
+            "actions_taken": actions_taken,
+            "summary": summary_obj.model_dump(mode="json"),
+            "trace": trace,
+        }
+
+    def generate_summary(state: OpsPilotState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        summary_obj = _build_conversation_summary(state)
+        trace = _append_trace(
+            state,
+            "generate_summary",
+            t0,
+            "ok",
+            f"Built English ConversationSummary (stage={summary_obj.current_stage.value})",
+        )
+        return {
+            "summary": summary_obj.model_dump(mode="json"),
+            "trace": trace,
+        }
+
+    def compose_reply(state: OpsPilotState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        qual = state.get("qualification") or {}
+        contact = state.get("contact") or {}
+        action_res = state.get("business_action_result") or {}
+        language = str(qual.get("language") or "en").lower()
+        if language not in ("en", "hi", "mr"):
+            language = "en"
+
+        escalated = bool(state.get("escalated"))
+        escalation_reason = state.get("escalation_reason") or ""
+        msg_text = str((state.get("event") or {}).get("text") or "")
+
+        system_prompt = (
+            f"You are the WhatsApp sales & operations assistant for {biz_cfg.business_name} ({biz_cfg.city}).\n"
+            "Strictly reply ONLY in the customer's target language ('en' English, 'hi' Hindi, or 'mr' Marathi).\n"
+            "Use ONLY exact INR amounts, GST figures, quote IDs, stock counts, slots, order IDs, and links "
+            "from the Business action result JSON. Never invent numbers.\n"
+            "If Escalated is true, politely inform the customer in their language that a specialist/manager "
+            "is reviewing their request and will respond shortly."
+        )
+        user_prompt = (
+            f"Target language: {language}\n"
+            f"Customer name: {contact.get('name') or 'Customer'}\n"
+            f"Customer message: {msg_text}\n"
+            f"Detected intent: {qual.get('intent', 'PRODUCT_ENQUIRY')}\n"
+            f"Escalated: {'true' if escalated else 'false'}\n"
+            f"Escalation reason: {escalation_reason or 'none'}\n"
+            f"Business action result JSON:\n{json.dumps(_to_json_safe(action_res), ensure_ascii=False)}"
+        )
+
+        reply_text = llm.complete_text(system_prompt, user_prompt).strip()
+        trace = _append_trace(
+            state,
+            "compose_reply",
+            t0,
+            "ok",
+            f"Composed {language} reply ({len(reply_text)} chars)",
+        )
+        return {
+            "reply_text": reply_text,
+            "trace": trace,
+        }
+
+    def persist_and_send(state: OpsPilotState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        assert db is not None
+        kipps = _get_kipps()
+        norm_phone = state["normalized_phone"]
+        event = state["event"]
+        qual = state.get("qualification") or {}
+        language = str(qual.get("language") or "en")
+        reply_text = str(state.get("reply_text") or "")
+        actions_taken = list(state.get("actions_taken") or [])
+        tags_to_apply = list(state.get("tags_to_apply") or [])
+        escalated = bool(state.get("escalated"))
+        summary = dict(state.get("summary") or {})
+        new_stage = str(state.get("new_stage") or LeadStage.NEW_LEAD.value)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        history = list(state.get("history") or [])
+        history.append(
+            {
+                "role": "user",
+                "message_id": event.get("message_id"),
+                "text": event.get("text"),
+                "timestamp": str(event.get("timestamp") or now_iso),
+            }
+        )
+        history.append(
+            {
+                "role": "assistant",
+                "text": reply_text,
+                "timestamp": now_iso,
+            }
+        )
+
+        if state.get("send_via_kipps"):
+            kipps.send_whatsapp_message(norm_phone, reply_text)
+            actions_taken.append("whatsapp_reply_sent")
+            if isinstance(summary, dict):
+                summary["actions_taken"] = list(actions_taken)
+
+        directives = {
+            "should_assign_human": escalated,
+            "tags_to_apply": tags_to_apply,
+            "owner_notification_text": summary.get("owner_brief") if escalated else None,
+        }
+
+        trace = _append_trace(
+            state,
+            "persist_and_send",
+            t0,
+            "ok",
+            f"Persisted conversation & processed_message (send_via_kipps={bool(state.get('send_via_kipps'))})",
+        )
+
+        conv = db.scalar(
+            select(Conversation)
+            .where(Conversation.phone == norm_phone)
+            .order_by(Conversation.updated_at.desc())
+        )
+        if conv is None:
+            conv = Conversation(
+                id=f"conv_{uuid4().hex[:12]}",
+                phone=norm_phone,
+                stage=new_stage,
+                language=language,
+                messages_json=json.dumps(history, ensure_ascii=False),
+                trace_json=json.dumps(trace, ensure_ascii=False),
+                summary_json=json.dumps(summary, ensure_ascii=False),
+                escalated=escalated,
+            )
+            db.add(conv)
+        else:
+            conv.stage = new_stage
+            conv.language = language
+            conv.messages_json = json.dumps(history, ensure_ascii=False)
+            conv.trace_json = json.dumps(trace, ensure_ascii=False)
+            conv.summary_json = json.dumps(summary, ensure_ascii=False)
+            conv.escalated = escalated
+
+        db.add(
+            ProcessedMessage(
+                message_id=str(event["message_id"]),
+                phone=norm_phone,
+            )
+        )
+        db.commit()
+
+        return {
+            "history": history,
+            "actions_taken": actions_taken,
+            "summary": summary,
+            "kipps_agent_directives": directives,
+            "trace": trace,
+        }
+
+    graph = StateGraph(OpsPilotState)
+    graph.add_node("receive_message", receive_message)
+    graph.add_node("load_contact", load_contact)
+    graph.add_node("analyze_and_qualify", analyze_and_qualify)
+    graph.add_node("execute_business_action", execute_business_action)
+    graph.add_node("crm_update", crm_update)
+    graph.add_node("handle_escalation", handle_escalation)
+    graph.add_node("generate_summary", generate_summary)
+    graph.add_node("compose_reply", compose_reply)
+    graph.add_node("persist_and_send", persist_and_send)
+
+    graph.set_entry_point("receive_message")
+    graph.add_conditional_edges(
+        "receive_message",
+        route_after_receive,
+        {
+            "load_contact": "load_contact",
+            END: END,
+        },
+    )
+    graph.add_edge("load_contact", "analyze_and_qualify")
+    graph.add_conditional_edges(
+        "analyze_and_qualify",
+        route_after_qualification,
+        {
+            "execute_business_action": "execute_business_action",
+            "crm_update": "crm_update",
+        },
+    )
+    graph.add_edge("execute_business_action", "crm_update")
+    graph.add_conditional_edges(
+        "crm_update",
+        route_after_crm,
+        {
+            "handle_escalation": "handle_escalation",
+            "generate_summary": "generate_summary",
+        },
+    )
+    graph.add_edge("handle_escalation", "generate_summary")
+    graph.add_edge("generate_summary", "compose_reply")
+    graph.add_edge("compose_reply", "persist_and_send")
+    graph.add_edge("persist_and_send", END)
+
+    return graph.compile()
+
+
+def get_workflow_mermaid() -> str:
+    """Return the Mermaid flowchart representation of the OpsPilot workflow."""
+    compiled = build_opspilot_graph(db=None)
+    return compiled.get_graph().draw_mermaid()
+
+
+def run_opspilot_turn(
+    db: Session,
+    event: InboundMessageEvent,
+    send_via_kipps: bool = False,
+    kipps_client: Optional[KippsClient] = None,
+    llm_client: Optional[LLMClient] = None,
+    business_config: Optional[BusinessConfig] = None,
+    settings: Optional[Settings] = None,
+) -> dict[str, Any]:
+    """Execute one full OpsPilot LangGraph turn and return the structured response payload."""
+    compiled = build_opspilot_graph(
+        db=db,
+        kipps_client=kipps_client,
+        llm_client=llm_client,
+        business_config=business_config,
+        settings=settings,
+    )
+    initial_state: OpsPilotState = {
+        "event": event.model_dump(mode="json"),
+        "send_via_kipps": send_via_kipps,
+        "trace": [],
+    }
+    final_state: OpsPilotState = compiled.invoke(initial_state)
+
+    qualification = final_state.get("qualification") or {}
+    return {
+        "reply_text": final_state.get("reply_text", ""),
+        "language": qualification.get("language", "en"),
+        "contact": final_state.get("contact"),
+        "qualification": qualification or None,
+        "actions_taken": final_state.get("actions_taken", []),
+        "business_action_result": final_state.get("business_action_result", {}),
+        "escalated": bool(final_state.get("escalated", False)),
+        "escalation_reason": final_state.get("escalation_reason"),
+        "kipps_agent_directives": final_state.get(
+            "kipps_agent_directives",
+            {
+                "should_assign_human": False,
+                "tags_to_apply": [],
+                "owner_notification_text": None,
+            },
+        ),
+        "summary": final_state.get("summary"),
+        "trace": final_state.get("trace", []),
+        "duplicate_ignored": bool(final_state.get("duplicate_ignored", False)),
+    }
