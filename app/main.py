@@ -4,14 +4,19 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router as api_router
 from app.core.config import get_settings, load_business_config
 from app.db.session import init_db
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 @asynccontextmanager
@@ -37,6 +42,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(api_router)
+if _STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def serve_dashboard() -> FileResponse:
+    """Serve the OpsPilot Operations Dashboard HTML shell."""
+    return FileResponse(str(_STATIC_DIR / "index.html"))
 
 
 @app.get("/health")

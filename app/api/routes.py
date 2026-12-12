@@ -15,12 +15,20 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.db.models import ContactMirror, Conversation, FollowUp
+from app.db.models import Appointment, ContactMirror, Conversation, FollowUp, Quotation
 from app.db.session import get_db, normalize_phone
 from app.graph.workflow import _to_json_safe, get_workflow_mermaid, run_opspilot_turn
 from app.integrations.kipps_client import get_kipps_client, get_today_live_call_count
 from app.models.schemas import InboundMessageEvent, KippsContact, LeadStage
 from app.services.business_actions import BusinessActionsService
+from app.services.dashboard_service import (
+    _serialize_appointment,
+    _serialize_quotation,
+    get_dashboard_overview,
+    reset_demo_data,
+    resolve_escalation,
+    seed_demo_scenarios,
+)
 from app.services.followup_service import FollowUpService, _serialize_followup
 
 
@@ -348,6 +356,28 @@ def get_conversation_by_phone(
             except json.JSONDecodeError:
                 summary = None
 
+    quotations_rows = list(
+        db.scalars(
+            select(Quotation)
+            .where(Quotation.phone == norm_phone)
+            .order_by(Quotation.created_at.desc())
+        )
+    )
+    appointments_rows = list(
+        db.scalars(
+            select(Appointment)
+            .where(Appointment.phone == norm_phone)
+            .order_by(Appointment.created_at.desc())
+        )
+    )
+    followups_rows = list(
+        db.scalars(
+            select(FollowUp)
+            .where(FollowUp.phone == norm_phone)
+            .order_by(FollowUp.step_number.asc(), FollowUp.scheduled_for.asc())
+        )
+    )
+
     return {
         "phone": norm_phone,
         "contact": contact_data,
@@ -358,7 +388,72 @@ def get_conversation_by_phone(
         "summary": summary,
         "escalated": escalated,
         "updated_at": updated_at,
+        "quotations": [_serialize_quotation(q) for q in quotations_rows],
+        "appointments": [_serialize_appointment(a) for a in appointments_rows],
+        "followups": [_serialize_followup(f) for f in followups_rows],
     }
+
+
+class ResolveEscalationRequest(BaseModel):
+    resolution_note: str = Field(default="Reviewed by owner")
+    next_stage: LeadStage = LeadStage.NEGOTIATION
+
+
+@router.get("/dashboard/overview")
+def dashboard_overview(
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return full dashboard telemetry, KPIs, pipeline board, follow-ups, activity, and outbox."""
+    settings = get_settings()
+    kipps_client = get_kipps_client(db, settings=settings)
+    return _to_json_safe(
+        get_dashboard_overview(db=db, settings=settings, kipps_client=kipps_client)
+    )
+
+
+@router.post("/conversations/{phone}/resolve")
+def resolve_conversation_escalation(
+    phone: str,
+    payload: ResolveEscalationRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Resolve an escalated lead and advance CRM stage."""
+    settings = get_settings()
+    kipps_client = get_kipps_client(db, settings=settings)
+    try:
+        return _to_json_safe(
+            resolve_escalation(
+                db=db,
+                kipps_client=kipps_client,
+                phone=phone,
+                resolution_note=payload.resolution_note,
+                next_stage=payload.next_stage,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/demo/seed")
+def demo_seed(
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Seed 4 realistic Indian SMB customer journeys at 0 live credits."""
+    settings = get_settings()
+    kipps_client = get_kipps_client(db, settings=settings)
+    return seed_demo_scenarios(db=db, settings=settings, kipps_client=kipps_client)
+
+
+@router.post("/demo/reset")
+def demo_reset(
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Clear operational demo tables while preserving kipps_usage_log."""
+    settings = get_settings()
+    kipps_client = get_kipps_client(db, settings=settings)
+    return reset_demo_data(db=db, kipps_client=kipps_client)
 
 
 class FastForwardRequest(BaseModel):
