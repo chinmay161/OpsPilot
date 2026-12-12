@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpsPilot — Autonomous AI Operations Manager</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark">OP</div>
+        <div>
+          <div class="brand-title-row">
+            <h1 class="brand-title">OpsPilot</h1>
+            <span class="brand-subtitle">Autonomous AI Operations Manager</span>
+            <span id="business-name-pill" class="pill pill-neutral">Loading...</span>
+          </div>
+          <p id="business-meta" class="brand-meta">Initializing operations telemetry...</p>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div class="status-pills">
+          <span id="kipps-mode-pill" class="pill pill-neutral">KIPPS: --</span>
+          <span id="llm-mode-pill" class="pill pill-neutral">LLM: --</span>
+          <span id="credits-pill" class="pill pill-indigo">Credits: 0 / 50 today</span>
+        </div>
+        <div class="action-buttons">
+          <button id="btn-seed" class="btn btn-primary" type="button">Seed Demo Data</button>
+          <button id="btn-reset" class="btn btn-ghost" type="button">Reset</button>
+          <button id="btn-refresh" class="btn btn-ghost" type="button">Refresh</button>
+          <button id="btn-api-key" class="btn btn-outline" type="button">API Key</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Toast Notification Banner -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Row 1: KPI Cards -->
+    <section class="kpi-grid" aria-label="Operations KPIs">
+      <article class="kpi-card">
+        <span class="kpi-label">Total Leads</span>
+        <strong id="kpi-total-leads" class="kpi-value">0</strong>
+        <span class="kpi-sub">Unique CRM contacts</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Qualified Leads</span>
+        <strong id="kpi-qualified-leads" class="kpi-value">0</strong>
+        <span class="kpi-sub">Qualified through Won</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Won Leads</span>
+        <strong id="kpi-won-leads" class="kpi-value text-emerald">0</strong>
+        <span class="kpi-sub">Closed &amp; converted</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Pending Follow-ups</span>
+        <strong id="kpi-pending-followups" class="kpi-value text-indigo">0</strong>
+        <span class="kpi-sub">Automated WhatsApp / Voice</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Escalations</span>
+        <strong id="kpi-escalations" class="kpi-value text-rose">0</strong>
+        <span class="kpi-sub">Needs owner review</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">AI Resolved</span>
+        <strong id="kpi-ai-resolved" class="kpi-value">0</strong>
+        <span class="kpi-sub">Handled autonomously</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Conversion Rate</span>
+        <strong id="kpi-conversion-rate" class="kpi-value">0.0%</strong>
+        <span id="kpi-pipeline-value" class="kpi-sub tabular">Pipeline: ₹0</span>
+      </article>
+    </section>
+
+    <!-- Main 2-Column Workspace -->
+    <main class="workspace">
+      <!-- Left Primary Column -->
+      <section class="primary-panel card">
+        <nav class="tab-bar" aria-label="Workspace Views">
+          <button class="tab-btn active" data-tab="pipeline" type="button">Pipeline Board</button>
+          <button class="tab-btn" data-tab="followups" type="button">Follow-up Queue &amp; Voice Fallback</button>
+          <button class="tab-btn" data-tab="simulator" type="button">WhatsApp Live Simulator</button>
+          <button class="tab-btn" data-tab="workflow" type="button">LangGraph Workflow &amp; Activity</button>
+        </nav>
+
+        <!-- Tab 1: Pipeline Board -->
+        <div id="tab-pipeline" class="tab-panel active">
+          <div id="empty-state" class="empty-state hidden">
+            <h3>No active leads yet</h3>
+            <p>Seed 4 realistic Indian SMB customer journeys (Bulk Quote, 18% Discount Escalation, Hindi Lead, Won Lead) or simulate a WhatsApp message.</p>
+            <div class="empty-cta-row">
+              <button id="btn-empty-seed" class="btn btn-primary" type="button">Seed Demo Data</button>
+              <button id="btn-empty-sim" class="btn btn-outline" type="button">Open WhatsApp Simulator</button>
+            </div>
+          </div>
+          <div id="pipeline-board" class="pipeline-board"></div>
+        </div>
+
+        <!-- Tab 2: Follow-up Queue & Voice Fallback -->
+        <div id="tab-followups" class="tab-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Scheduled Follow-ups &amp; Voice Fallback</h2>
+              <p class="muted">Step 1 (+24h/+12h WA) → Step 2 (+48h WA) → Step 3 (+72h Voice) → Step 4 (+76h Owner Alert)</p>
+            </div>
+            <button id="btn-run-due" class="btn btn-outline" type="button">Run Due Jobs</button>
+          </div>
+          <div id="followups-list" class="followups-list"></div>
+        </div>
+
+        <!-- Tab 3: WhatsApp Live Simulator -->
+        <div id="tab-simulator" class="tab-panel">
+          <div class="panel-header">
+            <div>
+              <h2>WhatsApp Live Simulator</h2>
+              <p class="muted">Sends a live turn through <code>POST /api/v1/ops/process</code> (LangGraph + Business Actions + CRM Sync).</p>
+            </div>
+          </div>
+
+          <div class="preset-row" id="sim-presets">
+            <button class="preset-pill" type="button" data-preset="bulk">Bulk Quote (25 Chairs)</button>
+            <button class="preset-pill" type="button" data-preset="discount">18% Discount (Escalate)</button>
+            <button class="preset-pill" type="button" data-preset="hindi">Hindi Enquiry (हिन्दी)</button>
+            <button class="preset-pill" type="button" data-preset="marathi">Marathi Enquiry (मराठी)</button>
+            <button class="preset-pill" type="button" data-preset="appointment">Book Showroom Visit</button>
+            <button class="preset-pill" type="button" data-preset="order">Order Status (ORD-1001)</button>
+          </div>
+
+          <form id="sim-form" class="sim-form">
+            <div class="form-row">
+              <label class="field">
+                <span>Customer Phone</span>
+                <input id="sim-phone" type="text" value="+919876543210" required />
+              </label>
+              <label class="field">
+                <span>Sender Name</span>
+                <input id="sim-name" type="text" value="Vikram Desai" />
+              </label>
+            </div>
+            <label class="field">
+              <span>WhatsApp Message</span>
+              <textarea id="sim-text" rows="3" placeholder="Type an English, Hindi, or Marathi customer message..." required></textarea>
+            </label>
+            <div class="sim-actions">
+              <button id="btn-sim-send" class="btn btn-primary" type="submit">Send Message</button>
+            </div>
+          </form>
+
+          <div id="sim-result" class="sim-result hidden"></div>
+        </div>
+
+        <!-- Tab 4: LangGraph Workflow & Activity -->
+        <div id="tab-workflow" class="tab-panel">
+          <div class="workflow-section">
+            <div class="panel-header">
+              <div>
+                <h2>Compiled LangGraph StateGraph</h2>
+                <p class="muted">Live topology rendered from <code>GET /api/v1/graph/mermaid</code></p>
+              </div>
+            </div>
+            <div id="mermaid-container" class="mermaid-box">
+              <pre id="mermaid-fallback" class="code-block">Loading graph...</pre>
+            </div>
+          </div>
+
+          <div class="activity-grid">
+            <div>
+              <h3>Recent Operations Activity</h3>
+              <div id="activity-list" class="activity-list"></div>
+            </div>
+            <div>
+              <h3>Kipps Mock Outbox</h3>
+              <div id="outbox-list" class="activity-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Sticky Column: Lead Inspector Drawer -->
+      <aside class="inspector-panel card" aria-label="Lead Inspector">
+        <div id="inspector-empty" class="inspector-empty">
+          <h3>Lead Inspector</h3>
+          <p class="muted">Select any lead card from the Pipeline Board, Follow-up Queue, or run the Simulator to inspect contact telemetry, quotations, transcript, and LangGraph trace.</p>
+        </div>
+        <div id="inspector-content" class="inspector-content hidden"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Optional API Key Modal -->
+  <div id="api-key-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="api-key-title">
+    <div class="modal-card">
+      <h3 id="api-key-title">OpsPilot API Key</h3>
+      <p class="muted">Enter <code>OPSPILOT_API_KEY</code> if enabled on the server. Stored in this browser tab's <code>sessionStorage</code>.</p>
+      <form id="api-key-form">
+        <input id="api-key-input" type="password" placeholder="Enter X-OpsPilot-Key..." autocomplete="off" />
+        <div class="modal-actions">
+          <button id="btn-api-key-clear" class="btn btn-ghost" type="button">Clear</button>
+          <button id="btn-api-key-cancel" class="btn btn-outline" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save &amp; Retry</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: false, theme: "neutral" });
+    window.__opspilotMermaid = mermaid;
+    if (typeof window.__renderMermaidIfReady === "function") {
+      window.__renderMermaidIfReady();
+    }
+  </script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

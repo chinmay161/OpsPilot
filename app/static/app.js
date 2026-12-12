@@ -1,0 +1,755 @@
+/* OpsPilot SaaS Operations Dashboard */
+
+const STAGES = [
+  "NEW_LEAD",
+  "QUALIFIED",
+  "QUOTATION_SENT",
+  "NEGOTIATION",
+  "WON",
+  "LOST",
+];
+
+const SIM_PRESETS = {
+  bulk: {
+    phone: "+919876543210",
+    name: "Vikram Desai",
+    text: "We need 25 ergonomic chairs for our Pune office, budget ₹2,00,000.",
+  },
+  discount: {
+    phone: "+919822012345",
+    name: "Ananya Joshi",
+    text: "Can you give me 18% discount on 15 motorized standing desks?",
+  },
+  hindi: {
+    phone: "+919820011122",
+    name: "Suresh Verma",
+    text: "मुझे ऑफिस के लिए एर्गोनोमिक कुर्सी चाहिए, भाव बताइए",
+  },
+  marathi: {
+    phone: "+919820033344",
+    name: "Sneha Patil",
+    text: "मला एर्गोनोमिक खुर्ची बद्दल माहिती पाहिजे, दर किती आहे?",
+  },
+  appointment: {
+    phone: "+919765077889",
+    name: "Karan Malhotra",
+    text: "Please book a showroom visit for 2026-12-12 11:00 IST.",
+  },
+  order: {
+    phone: "+919823011223",
+    name: "Ritu Kapoor",
+    text: "Where is my order AFS-ORD-1001?",
+  },
+};
+
+const state = {
+  overview: null,
+  selectedPhone: null,
+  selectedDetail: null,
+  mermaidText: null,
+  activeTab: "pipeline",
+};
+
+const API_KEY_STORAGE = "opspilot_api_key";
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function formatInr(val) {
+  if (val === null || val === undefined || val === "") return "--";
+  const num = Number(val);
+  if (Number.isNaN(num)) return String(val);
+  return "₹" + num.toLocaleString("en-IN", { maximumFractionDigits: 2 });
+}
+
+function formatTime(iso) {
+  if (!iso) return "--";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleString("en-IN", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function showToast(message, type = "ok") {
+  const toast = document.getElementById("toast");
+  toast.textContent = message;
+  toast.className = `toast toast-${type}`;
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => {
+    toast.classList.add("hidden");
+  }, 4500);
+}
+
+function getApiKey() {
+  return sessionStorage.getItem(API_KEY_STORAGE) || "";
+}
+
+function openApiKeyModal() {
+  const modal = document.getElementById("api-key-modal");
+  const input = document.getElementById("api-key-input");
+  input.value = getApiKey();
+  modal.classList.remove("hidden");
+  input.focus();
+}
+
+function closeApiKeyModal() {
+  document.getElementById("api-key-modal").classList.add("hidden");
+}
+
+async function apiFetch(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (!headers.has("Content-Type") && options.body) {
+    headers.set("Content-Type", "application/json");
+  }
+  const key = getApiKey();
+  if (key) {
+    headers.set("X-OpsPilot-Key", key);
+  }
+  const resp = await fetch(url, { ...options, headers });
+  if (resp.status === 401) {
+    openApiKeyModal();
+    throw new Error("API key required or invalid (HTTP 401)");
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `Request failed (${resp.status})`);
+  }
+  return data;
+}
+
+function stageBadgeClass(stage) {
+  switch (stage) {
+    case "WON":
+      return "badge-emerald";
+    case "NEGOTIATION":
+      return "badge-amber";
+    case "QUOTATION_SENT":
+    case "QUALIFIED":
+      return "badge-indigo";
+    case "LOST":
+      return "badge-rose";
+    default:
+      return "badge-neutral";
+  }
+}
+
+function renderHeaderAndKpis(overview) {
+  const { business, system, kpis } = overview;
+  document.getElementById("business-name-pill").textContent = business.name;
+  document.getElementById("business-meta").textContent = `${business.industry} • ${business.city} • Currency: ${business.currency}`;
+
+  const kippsPill = document.getElementById("kipps-mode-pill");
+  kippsPill.textContent = `KIPPS: ${String(system.kipps_mode || "mock").toUpperCase()}`;
+  kippsPill.className = `pill ${system.kipps_mode === "live" ? "pill-emerald" : "pill-neutral"}`;
+
+  const llmPill = document.getElementById("llm-mode-pill");
+  llmPill.textContent = `LLM: ${String(system.llm_mode || "mock").toUpperCase()}`;
+  llmPill.className = `pill ${system.llm_mode === "live" ? "pill-indigo" : "pill-neutral"}`;
+
+  document.getElementById("credits-pill").textContent = `Credits: ${system.kipps_live_calls_today} / ${system.kipps_daily_cap} today`;
+
+  document.getElementById("kpi-total-leads").textContent = kpis.total_leads;
+  document.getElementById("kpi-qualified-leads").textContent = kpis.qualified_leads;
+  document.getElementById("kpi-won-leads").textContent = kpis.won_leads;
+  document.getElementById("kpi-pending-followups").textContent = kpis.pending_followups;
+  document.getElementById("kpi-escalations").textContent = kpis.escalations;
+  document.getElementById("kpi-ai-resolved").textContent = kpis.ai_resolved;
+  document.getElementById("kpi-conversion-rate").textContent = `${kpis.conversion_rate_pct.toFixed(1)}%`;
+  document.getElementById("kpi-pipeline-value").textContent = `Pipeline: ${formatInr(kpis.pipeline_value_inr)}`;
+}
+
+function renderPipeline(overview) {
+  const emptyEl = document.getElementById("empty-state");
+  const boardEl = document.getElementById("pipeline-board");
+
+  if (!overview.leads || overview.leads.length === 0) {
+    emptyEl.classList.remove("hidden");
+    boardEl.classList.add("hidden");
+    boardEl.innerHTML = "";
+    return;
+  }
+
+  emptyEl.classList.add("hidden");
+  boardEl.classList.remove("hidden");
+
+  boardEl.innerHTML = STAGES.map((stage) => {
+    const cards = overview.pipeline[stage] || [];
+    const cardsHtml = cards.length
+      ? cards
+          .map((lead) => {
+            const isSelected = state.selectedPhone === lead.phone;
+            const tagsHtml = (lead.tags || [])
+              .slice(0, 4)
+              .map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`)
+              .join("");
+            return `
+              <div class="lead-card ${isSelected ? "selected" : ""}" data-phone="${escapeHtml(lead.phone)}">
+                <div class="lead-card-top">
+                  <div>
+                    <div class="lead-name">${escapeHtml(lead.name)}</div>
+                    <div class="lead-phone">${escapeHtml(lead.phone)}</div>
+                  </div>
+                  <span class="badge badge-indigo">Score ${lead.lead_score}</span>
+                </div>
+                <div class="lead-meta-row">
+                  <span class="badge badge-neutral">${escapeHtml((lead.language || "en").toUpperCase())}</span>
+                  ${lead.budget_inr ? `<span class="badge badge-emerald tabular">${formatInr(lead.budget_inr)}</span>` : ""}
+                  ${lead.escalated ? `<span class="badge badge-rose">ESCALATED</span>` : ""}
+                </div>
+                ${tagsHtml ? `<div class="tag-row">${tagsHtml}</div>` : ""}
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="muted" style="font-size:11.5px;padding:6px 2px;">No leads</div>`;
+
+    return `
+      <div class="stage-col">
+        <div class="stage-col-header">
+          <span>${stage.replaceAll("_", " ")}</span>
+          <span class="badge badge-neutral">${cards.length}</span>
+        </div>
+        ${cardsHtml}
+      </div>
+    `;
+  }).join("");
+
+  boardEl.querySelectorAll(".lead-card").forEach((el) => {
+    el.addEventListener("click", () => selectLead(el.dataset.phone));
+  });
+}
+
+function renderFollowups(overview) {
+  const listEl = document.getElementById("followups-list");
+  const items = overview.followups || [];
+  if (!items.length) {
+    listEl.innerHTML = `<div class="muted">No follow-ups scheduled yet.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = items
+    .map((fu) => {
+      const isPending = fu.status === "PENDING";
+      const statusBadge =
+        fu.status === "PENDING"
+          ? "badge-indigo"
+          : fu.status === "ESCALATED"
+          ? "badge-rose"
+          : fu.status === "CANCELLED"
+          ? "badge-neutral"
+          : "badge-emerald";
+
+      let preview = fu.message_template;
+      if (fu.channel === "VOICE") {
+        try {
+          const parsed = JSON.parse(fu.message_template);
+          preview = `Voice Script (${(parsed.language || "en").toUpperCase()}): ${parsed.product || "Enquiry"} ${parsed.quote_id ? `• Quote ${parsed.quote_id}` : ""}`;
+        } catch {
+          preview = fu.message_template;
+        }
+      }
+
+      const controls = isPending
+        ? `
+          <div class="fu-actions">
+            <button class="btn btn-primary btn-sm" data-ff-phone="${escapeHtml(fu.phone)}" type="button">Fast-Forward Next Step</button>
+            ${
+              fu.channel === "VOICE"
+                ? `
+                  <button class="btn btn-emerald btn-sm" data-voice-phone="${escapeHtml(fu.phone)}" data-voice-outcome="success" type="button">Voice: Success</button>
+                  <button class="btn btn-amber btn-sm" data-voice-phone="${escapeHtml(fu.phone)}" data-voice-outcome="missed_call" type="button">Voice: Missed Call</button>
+                `
+                : ""
+            }
+          </div>
+        `
+        : "";
+
+      return `
+        <div class="fu-card">
+          <div class="fu-top">
+            <div>
+              <strong>${escapeHtml(fu.contact_name || fu.phone)}</strong>
+              <span class="muted">(${escapeHtml(fu.phone)})</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <span class="badge badge-neutral">Step ${fu.step_number} • ${escapeHtml(fu.channel)}</span>
+              <span class="badge ${statusBadge}">${escapeHtml(fu.status)}</span>
+              <span class="muted tabular">${formatTime(fu.scheduled_for)}</span>
+            </div>
+          </div>
+          <div class="fu-msg">${escapeHtml(preview)}</div>
+          ${controls}
+        </div>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll("[data-ff-phone]").forEach((btn) => {
+    btn.addEventListener("click", () => runFastForward(btn.dataset.ffPhone));
+  });
+  listEl.querySelectorAll("[data-voice-phone]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      triggerVoiceOutcome(btn.dataset.voicePhone, btn.dataset.voiceOutcome)
+    );
+  });
+}
+
+function renderActivityAndOutbox(overview) {
+  const actEl = document.getElementById("activity-list");
+  const outEl = document.getElementById("outbox-list");
+
+  const acts = overview.recent_activity || [];
+  actEl.innerHTML = acts.length
+    ? acts
+        .map(
+          (a) => `
+          <div class="activity-item">
+            <div style="display:flex;justify-content:space-between;gap:8px;">
+              <strong>${escapeHtml(a.title)}</strong>
+              <span class="muted tabular">${formatTime(a.timestamp)}</span>
+            </div>
+            <div class="muted">${escapeHtml(a.detail)}</div>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted">No recent activity recorded.</div>`;
+
+  const outbox = overview.outbox || [];
+  outEl.innerHTML = outbox.length
+    ? outbox
+        .map(
+          (o) => `
+          <div class="activity-item">
+            <div style="display:flex;justify-content:space-between;gap:8px;">
+              <strong>${escapeHtml((o.channel || "outbound").toUpperCase())} → ${escapeHtml(o.phone)}</strong>
+              <span class="badge badge-neutral">${escapeHtml(o.status || "")}</span>
+            </div>
+            <div class="muted">${escapeHtml(o.text || JSON.stringify(o.summary || o.script_context || ""))}</div>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted">Outbox is empty (or running in live mode).</div>`;
+}
+
+function renderInspector(detail) {
+  const emptyEl = document.getElementById("inspector-empty");
+  const contentEl = document.getElementById("inspector-content");
+
+  if (!detail || !detail.contact) {
+    emptyEl.classList.remove("hidden");
+    contentEl.classList.add("hidden");
+    contentEl.innerHTML = "";
+    return;
+  }
+
+  emptyEl.classList.add("hidden");
+  contentEl.classList.remove("hidden");
+
+  const c = detail.contact;
+  const summary = detail.summary || {};
+  const pendingCount = (detail.followups || []).filter((f) => f.status === "PENDING").length;
+  const tagsHtml = (c.tags || [])
+    .map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`)
+    .join("");
+
+  const escalationBanner = detail.escalated
+    ? `
+      <div class="escalation-box">
+        <h4>Human-in-the-Loop Escalation Active</h4>
+        <div class="muted">${escapeHtml(summary.owner_brief || "Customer request requires owner review.")}</div>
+        <input id="resolve-note-input" type="text" style="margin-top:8px;" value="Approved by owner" placeholder="Enter resolution note..." />
+        <div class="escalation-actions">
+          <button id="btn-resolve-neg" class="btn btn-amber btn-sm" type="button">Approve (Negotiation)</button>
+          <button id="btn-resolve-won" class="btn btn-emerald btn-sm" type="button">Mark Won</button>
+        </div>
+      </div>
+    `
+    : "";
+
+  const quotesHtml = (detail.quotations || []).length
+    ? detail.quotations
+        .map(
+          (q) => `
+          <div class="sub-card tabular">
+            <div style="display:flex;justify-content:space-between;">
+              <strong>${escapeHtml(q.quote_id)}</strong>
+              <span class="badge ${q.status === "PENDING_APPROVAL" ? "badge-rose" : "badge-emerald"}">${escapeHtml(q.status)}</span>
+            </div>
+            <div class="muted">Subtotal: ${formatInr(q.subtotal_inr)} • Discount: ${q.discount_pct}% • 18% GST: ${formatInr(q.gst_inr)}</div>
+            <div><strong>Grand Total: ${formatInr(q.total_inr)}</strong></div>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted">No quotations generated.</div>`;
+
+  const apptsHtml = (detail.appointments || []).length
+    ? detail.appointments
+        .map(
+          (a) => `
+          <div class="sub-card">
+            <strong>${escapeHtml(a.appointment_id)}</strong> • ${escapeHtml(a.slot)}
+            <div class="muted">${escapeHtml(a.purpose)} (${escapeHtml(a.status)})</div>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted">No appointments booked.</div>`;
+
+  const msgsHtml = (detail.messages || []).length
+    ? detail.messages
+        .map((m) => {
+          const role = m.role || "user";
+          const cls = role === "assistant" ? "chat-assistant" : role === "system" ? "chat-system" : "chat-user";
+          return `
+            <div class="chat-bubble ${cls}">
+              <div style="font-size:10.5px;font-weight:700;text-transform:uppercase;color:var(--subtle);">${escapeHtml(role)}</div>
+              <div>${escapeHtml(m.text)}</div>
+            </div>`;
+        })
+        .join("")
+    : `<div class="muted">No messages yet.</div>`;
+
+  const traceHtml = (detail.trace || []).length
+    ? detail.trace
+        .map(
+          (t) => `
+          <div class="trace-row">
+            <span><strong>${escapeHtml(t.node)}</strong> <span class="muted">(${escapeHtml(t.status)})</span></span>
+            <span class="tabular muted">${t.duration_ms ?? 0} ms</span>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted">No execution trace.</div>`;
+
+  contentEl.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+      <div>
+        <h3 style="margin:0;font-size:16px;">${escapeHtml(c.name || "Unknown Lead")}</h3>
+        <div class="muted tabular">${escapeHtml(detail.phone)} ${c.city ? `• ${escapeHtml(c.city)}` : ""} ${c.business ? `• ${escapeHtml(c.business)}` : ""}</div>
+      </div>
+      <span class="badge ${stageBadgeClass(detail.stage)}">${escapeHtml(detail.stage)}</span>
+    </div>
+
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+      <span class="badge badge-indigo">Lead Score: ${c.lead_score}/100</span>
+      <span class="badge badge-neutral">Priority: ${escapeHtml(c.priority)}</span>
+      <span class="badge badge-neutral">Lang: ${escapeHtml((detail.language || "en").toUpperCase())}</span>
+      ${c.budget_inr ? `<span class="badge badge-emerald tabular">Budget: ${formatInr(c.budget_inr)}</span>` : ""}
+    </div>
+    <div class="score-bar-track"><div class="score-bar-fill" style="width:${Math.min(100, Math.max(0, c.lead_score || 0))}%"></div></div>
+    ${tagsHtml ? `<div class="tag-row">${tagsHtml}</div>` : ""}
+
+    ${escalationBanner}
+
+    ${
+      pendingCount > 0
+        ? `<div style="margin-top:10px;"><button id="btn-inspector-ff" class="btn btn-primary btn-sm" type="button">Fast-Forward Next Follow-up (${pendingCount} pending)</button></div>`
+        : ""
+    }
+
+    <div class="inspector-section">
+      <h4>Owner Brief &amp; AI Summary</h4>
+      <div class="sub-card">
+        <div><strong>Intent:</strong> ${escapeHtml(summary.intent || "--")} • <strong>Sentiment:</strong> ${escapeHtml(summary.sentiment || "--")}</div>
+        <div><strong>Next Best Action:</strong> ${escapeHtml(summary.next_best_action || "--")}</div>
+        <div class="muted" style="margin-top:4px;">${escapeHtml(summary.owner_brief || "Summary unavailable.")}</div>
+      </div>
+    </div>
+
+    <div class="inspector-section">
+      <h4>Quotations &amp; Appointments</h4>
+      ${quotesHtml}
+      ${apptsHtml}
+    </div>
+
+    <div class="inspector-section">
+      <h4>Conversation Transcript</h4>
+      <div class="chat-list">${msgsHtml}</div>
+    </div>
+
+    <div class="inspector-section">
+      <h4>LangGraph Execution Trace</h4>
+      ${traceHtml}
+    </div>
+  `;
+
+  if (detail.escalated) {
+    document.getElementById("btn-resolve-neg")?.addEventListener("click", () =>
+      resolveLeadEscalation(detail.phone, "NEGOTIATION")
+    );
+    document.getElementById("btn-resolve-won")?.addEventListener("click", () =>
+      resolveLeadEscalation(detail.phone, "WON")
+    );
+  }
+  document.getElementById("btn-inspector-ff")?.addEventListener("click", () =>
+    runFastForward(detail.phone)
+  );
+}
+
+async function renderMermaidDiagram() {
+  if (!state.mermaidText) {
+    try {
+      const res = await apiFetch("/api/v1/graph/mermaid");
+      state.mermaidText = res.mermaid;
+    } catch (err) {
+      document.getElementById("mermaid-fallback").textContent = `Unable to load graph: ${err.message}`;
+      return;
+    }
+  }
+
+  const container = document.getElementById("mermaid-container");
+  const mermaid = window.__opspilotMermaid;
+  if (mermaid && typeof mermaid.render === "function") {
+    try {
+      const { svg } = await mermaid.render("opspilot-mermaid-svg", state.mermaidText);
+      container.innerHTML = svg;
+      return;
+    } catch {
+      // Fall back to preformatted mermaid text below
+    }
+  }
+  container.innerHTML = `<pre id="mermaid-fallback" class="code-block">${escapeHtml(state.mermaidText)}</pre>`;
+}
+
+window.__renderMermaidIfReady = () => {
+  if (state.mermaidText) {
+    renderMermaidDiagram();
+  }
+};
+
+async function selectLead(phone) {
+  if (!phone) return;
+  state.selectedPhone = phone;
+  if (state.overview) {
+    renderPipeline(state.overview);
+  }
+  try {
+    const detail = await apiFetch(`/api/v1/conversations/${encodeURIComponent(phone)}`);
+    state.selectedDetail = detail;
+    renderInspector(detail);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function refreshDashboard(preferredPhone = null) {
+  try {
+    const overview = await apiFetch("/api/v1/dashboard/overview");
+    state.overview = overview;
+    renderHeaderAndKpis(overview);
+    renderPipeline(overview);
+    renderFollowups(overview);
+    renderActivityAndOutbox(overview);
+
+    const targetPhone =
+      preferredPhone ||
+      (overview.leads.some((l) => l.phone === state.selectedPhone) ? state.selectedPhone : null) ||
+      (overview.leads[0]?.phone ?? null);
+
+    if (targetPhone) {
+      await selectLead(targetPhone);
+    } else {
+      state.selectedPhone = null;
+      state.selectedDetail = null;
+      renderInspector(null);
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function runFastForward(phone) {
+  try {
+    const res = await apiFetch(`/api/v1/demo/fast-forward/${encodeURIComponent(phone)}?steps=1`, {
+      method: "POST",
+    });
+    if (res.count === 0) {
+      showToast("No pending follow-ups left for this lead.", "ok");
+    } else {
+      const step = res.executed[0];
+      showToast(`Executed Step ${step.step_number} (${step.channel}) -> ${step.status}`, "ok");
+    }
+    await refreshDashboard(res.phone || phone);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function triggerVoiceOutcome(phone, outcome) {
+  try {
+    const res = await apiFetch("/api/v1/webhooks/kipps/voice-outcome", {
+      method: "POST",
+      body: JSON.stringify({
+        phone,
+        outcome,
+        transcript:
+          outcome === "success"
+            ? "Customer re-engaged on voice call and requested revised delivery timeline."
+            : "Customer did not answer automated voice fallback.",
+      }),
+    });
+    showToast(`Voice outcome '${outcome}' processed -> stage ${res.stage}`, "ok");
+    await refreshDashboard(res.phone || phone);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function resolveLeadEscalation(phone, nextStage) {
+  const noteInput = document.getElementById("resolve-note-input");
+  const note = (noteInput?.value || "").trim() || `Approved to ${nextStage}`;
+  try {
+    const res = await apiFetch(`/api/v1/conversations/${encodeURIComponent(phone)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ resolution_note: note, next_stage: nextStage }),
+    });
+    showToast(`Escalation resolved -> ${res.stage}`, "ok");
+    await refreshDashboard(res.phone || phone);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function switchTab(tabName) {
+  state.activeTab = tabName;
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.classList.toggle("active", panel.id === `tab-${tabName}`);
+  });
+  if (tabName === "workflow") {
+    renderMermaidDiagram();
+  }
+}
+
+function wireEvents() {
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  const handleSeed = async () => {
+    try {
+      await apiFetch("/api/v1/demo/seed", { method: "POST" });
+      showToast("Seeded 4 realistic customer journeys (0 Kipps live credits used).", "ok");
+      await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
+  document.getElementById("btn-seed").addEventListener("click", handleSeed);
+  document.getElementById("btn-empty-seed").addEventListener("click", handleSeed);
+  document.getElementById("btn-empty-sim").addEventListener("click", () => switchTab("simulator"));
+
+  document.getElementById("btn-reset").addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/v1/demo/reset", { method: "POST" });
+      state.selectedPhone = null;
+      showToast("Demo data cleared (Kipps credit audit log preserved).", "ok");
+      await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-refresh").addEventListener("click", () => refreshDashboard());
+  document.getElementById("btn-run-due").addEventListener("click", async () => {
+    try {
+      const res = await apiFetch("/api/v1/followups/run-due", { method: "POST" });
+      showToast(`Executed ${res.count} due follow-up job(s).`, "ok");
+      await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  // Simulator presets
+  document.querySelectorAll("#sim-presets .preset-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = SIM_PRESETS[btn.dataset.preset];
+      if (!preset) return;
+      document.getElementById("sim-phone").value = preset.phone;
+      document.getElementById("sim-name").value = preset.name;
+      document.getElementById("sim-text").value = preset.text;
+    });
+  });
+
+  // Simulator submit
+  document.getElementById("sim-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const phone = document.getElementById("sim-phone").value.trim();
+    const senderName = document.getElementById("sim-name").value.trim();
+    const text = document.getElementById("sim-text").value.trim();
+    const resultEl = document.getElementById("sim-result");
+
+    try {
+      const res = await apiFetch("/api/v1/ops/process", {
+        method: "POST",
+        body: JSON.stringify({
+          phone,
+          sender_name: senderName || null,
+          text,
+          channel: "whatsapp",
+        }),
+      });
+      const tags = (res.kipps_agent_directives?.tags_to_apply || [])
+        .map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`)
+        .join("");
+
+      resultEl.classList.remove("hidden");
+      resultEl.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+          <strong>Grounded Reply (${escapeHtml((res.language || "en").toUpperCase())})</strong>
+          <span class="badge ${res.escalated ? "badge-rose" : "badge-emerald"}">${res.escalated ? "ESCALATED TO HUMAN" : "AI RESOLVED"}</span>
+        </div>
+        <div style="background:#fff;padding:10px;border-radius:6px;border:1px solid var(--border);margin-bottom:8px;">${escapeHtml(res.reply_text)}</div>
+        <div class="tag-row" style="margin-bottom:8px;">${tags}</div>
+        <details>
+          <summary class="muted" style="cursor:pointer;">Kipps Agent Directives</summary>
+          <pre class="code-block" style="margin-top:6px;">${escapeHtml(JSON.stringify(res.kipps_agent_directives, null, 2))}</pre>
+        </details>
+      `;
+      showToast("Simulated WhatsApp turn completed.", "ok");
+      await refreshDashboard(res.contact?.phone || phone);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  // API Key modal
+  document.getElementById("btn-api-key").addEventListener("click", openApiKeyModal);
+  document.getElementById("btn-api-key-cancel").addEventListener("click", closeApiKeyModal);
+  document.getElementById("btn-api-key-clear").addEventListener("click", () => {
+    sessionStorage.removeItem(API_KEY_STORAGE);
+    document.getElementById("api-key-input").value = "";
+    closeApiKeyModal();
+    refreshDashboard();
+  });
+  document.getElementById("api-key-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const val = document.getElementById("api-key-input").value.trim();
+    if (val) {
+      sessionStorage.setItem(API_KEY_STORAGE, val);
+    } else {
+      sessionStorage.removeItem(API_KEY_STORAGE);
+    }
+    closeApiKeyModal();
+    await refreshDashboard();
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  wireEvents();
+  refreshDashboard();
+});
