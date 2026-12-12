@@ -1061,8 +1061,11 @@ def build_opspilot_graph(
         system_prompt = (
             f"You are the WhatsApp sales & operations assistant for {biz_cfg.business_name} ({biz_cfg.city}).\n"
             "Strictly reply ONLY in the customer's target language ('en' English, 'hi' Hindi, or 'mr' Marathi).\n"
-            "Use ONLY exact INR amounts, GST figures, quote IDs, stock counts, slots, order IDs, and links "
-            "from the Business action result JSON. Never invent numbers.\n"
+            "Format cleanly for WhatsApp mobile reading: short concise paragraphs, simple *bold* emphasis, "
+            "clean bullet points where helpful, and Indian ₹ comma formatting (e.g., ₹2,50,000). "
+            "Do NOT output markdown tables, # headings, or raw JSON.\n"
+            "Strict grounding: use ONLY exact INR amounts, GST figures, quote IDs, stock counts, slots, "
+            "order IDs, and links from the Business action result JSON. Never invent numbers or SKUs.\n"
             "If Escalated is true, politely inform the customer in their language that a specialist/manager "
             "is reviewing their request and will respond shortly."
         )

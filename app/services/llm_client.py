@@ -127,7 +127,207 @@ class LLMClient:
         match = _CODE_FENCE_RE.match(text)
         if match:
             return match.group(1).strip()
+        fence_search = re.search(
+            r"```(?:json|JSON)?\s*\n?(.*?)\n?\s*```", text, re.DOTALL
+        )
+        if fence_search:
+            return fence_search.group(1).strip()
         return text
+
+    @classmethod
+    def _extract_json_string(cls, raw_text: str) -> str:
+        """Extract the outermost JSON object from fenced or prose-wrapped LLM output."""
+        text = cls._strip_code_fences(raw_text)
+        start = text.find("{")
+        if start == -1:
+            return text
+
+        depth = 0
+        in_string = False
+        escape = False
+        for idx in range(start, len(text)):
+            ch = text[idx]
+            if escape:
+                escape = False
+                continue
+            if ch == "\\" and in_string:
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if not in_string:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return text[start : idx + 1]
+
+        end = text.rfind("}")
+        if end > start:
+            return text[start : end + 1]
+        return text
+
+    @staticmethod
+    def _normalize_intent_value(raw: Any) -> str:
+        if isinstance(raw, Intent):
+            return raw.value
+        if not isinstance(raw, str) or not raw.strip():
+            return Intent.GENERAL_SUPPORT.value
+        cleaned = re.sub(r"[\s\-]+", "_", raw.strip()).upper()
+        cleaned = cleaned.replace("INQUIRY", "ENQUIRY")
+        valid_values = {item.value for item in Intent}
+        if cleaned in valid_values:
+            return cleaned
+        aliases = {
+            "BULK": Intent.BULK_PURCHASE.value,
+            "DISCOUNT": Intent.DISCOUNT_REQUEST.value,
+            "APPOINTMENT": Intent.APPOINTMENT_BOOKING.value,
+            "BOOKING": Intent.APPOINTMENT_BOOKING.value,
+            "ORDER": Intent.ORDER_STATUS.value,
+            "PAYMENT": Intent.PAYMENT_ENQUIRY.value,
+            "INVENTORY": Intent.INVENTORY_ENQUIRY.value,
+            "PRODUCT": Intent.PRODUCT_ENQUIRY.value,
+            "SUPPORT": Intent.GENERAL_SUPPORT.value,
+        }
+        return aliases.get(cleaned, Intent.GENERAL_SUPPORT.value)
+
+    @staticmethod
+    def _normalize_priority_value(raw: Any) -> str:
+        if isinstance(raw, Priority):
+            return raw.value
+        if isinstance(raw, str) and raw.strip():
+            upper = raw.strip().upper()
+            if upper in {p.value for p in Priority}:
+                return upper
+        return Priority.MEDIUM.value
+
+    @staticmethod
+    def _normalize_language_value(raw: Any) -> str:
+        if not isinstance(raw, str) or not raw.strip():
+            return "en"
+        lower = raw.strip().lower()
+        if lower in ("hi", "hindi", "hin") or lower.startswith("hi-") or lower.startswith("hi_"):
+            return "hi"
+        if lower in ("mr", "marathi", "mar") or lower.startswith("mr-") or lower.startswith("mr_"):
+            return "mr"
+        if lower in ("en", "english", "eng") or lower.startswith("en-") or lower.startswith("en_"):
+            return "en"
+        return "en"
+
+    @staticmethod
+    def _coerce_budget_inr(raw: Any) -> Optional[int]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            return raw if raw >= 0 else None
+        if isinstance(raw, float):
+            val = int(round(raw))
+            return val if val >= 0 else None
+        if isinstance(raw, str):
+            text = raw.strip().lower()
+            if not text:
+                return None
+            multiplier = 1.0
+            if any(tok in text for tok in ("lakh", "lakhs", "lac", "lacs")):
+                multiplier = 100000.0
+            elif re.search(r"\d\s*k\b", text):
+                multiplier = 1000.0
+            cleaned = re.sub(r"(?:₹|rs\.?|inr|lakh|lakhs|lac|lacs|/[-=]?|,)", "", text)
+            match = re.search(r"(\d+(?:\.\d+)?)", cleaned)
+            if not match:
+                return None
+            num = float(match.group(1)) * multiplier
+            val = int(round(num))
+            return val if val >= 0 else None
+        return None
+
+    @staticmethod
+    def _coerce_confidence(raw: Any) -> float:
+        if raw is None or isinstance(raw, bool):
+            return 0.8
+        val: Optional[float] = None
+        had_percent = False
+        if isinstance(raw, (int, float)):
+            val = float(raw)
+        elif isinstance(raw, str):
+            text = raw.strip()
+            if "%" in text:
+                had_percent = True
+                text = text.replace("%", "")
+            match = re.search(r"-?\d+(?:\.\d+)?", text)
+            if match:
+                val = float(match.group(0))
+        if val is None:
+            return 0.8
+        if had_percent or (1.0 < val <= 100.0):
+            val = val / 100.0
+        return max(0.0, min(1.0, val))
+
+    @staticmethod
+    def _coerce_lead_score(raw: Any) -> int:
+        if raw is None or isinstance(raw, bool):
+            return 50
+        val: Optional[int] = None
+        if isinstance(raw, int):
+            val = raw
+        elif isinstance(raw, float):
+            val = int(round(raw))
+        elif isinstance(raw, str):
+            match = re.search(r"-?\d+(?:\.\d+)?", raw.strip())
+            if match:
+                val = int(round(float(match.group(0))))
+        if val is None:
+            return 50
+        return max(0, min(100, val))
+
+    @classmethod
+    def _normalize_json_payload(
+        cls, data: dict[str, Any], response_model: Type[T]
+    ) -> dict[str, Any]:
+        """Normalize provider JSON quirks for QualificationResult before Pydantic validation."""
+        if response_model is not QualificationResult:
+            return data
+
+        out = dict(data)
+        out["language"] = cls._normalize_language_value(out.get("language"))
+        out["intent"] = cls._normalize_intent_value(out.get("intent"))
+
+        raw_sec = out.get("secondary_intents")
+        if raw_sec is None:
+            out["secondary_intents"] = []
+        elif isinstance(raw_sec, str):
+            out["secondary_intents"] = [cls._normalize_intent_value(raw_sec)]
+        elif isinstance(raw_sec, list):
+            out["secondary_intents"] = list(
+                dict.fromkeys(cls._normalize_intent_value(item) for item in raw_sec)
+            )
+        else:
+            out["secondary_intents"] = []
+
+        raw_entities = out.get("extracted_entities")
+        out["extracted_entities"] = dict(raw_entities) if isinstance(raw_entities, dict) else {}
+
+        out["budget_inr"] = cls._coerce_budget_inr(out.get("budget_inr"))
+        out["priority"] = cls._normalize_priority_value(out.get("priority"))
+        out["confidence"] = cls._coerce_confidence(out.get("confidence"))
+        out["lead_score"] = cls._coerce_lead_score(out.get("lead_score"))
+
+        nba = out.get("next_best_action")
+        out["next_best_action"] = str(nba).strip() if nba is not None else ""
+
+        raw_esc = out.get("needs_escalation")
+        if isinstance(raw_esc, str):
+            out["needs_escalation"] = raw_esc.strip().lower() in ("true", "1", "yes")
+        else:
+            out["needs_escalation"] = bool(raw_esc) if raw_esc is not None else False
+
+        esc_reason = out.get("escalation_reason")
+        out["escalation_reason"] = (
+            str(esc_reason).strip() if isinstance(esc_reason, str) and esc_reason.strip() else None
+        )
+        return out
 
     def complete_text(self, system_prompt: str, user_prompt: str) -> str:
         """Generate a plain-text completion, failing over across configured models."""
@@ -208,8 +408,13 @@ class LLMClient:
                 raw_content = ""
                 try:
                     raw_content = self._extract_content(response)
-                    cleaned = self._strip_code_fences(raw_content)
-                    parsed = response_model.model_validate_json(cleaned)
+                    cleaned = self._extract_json_string(raw_content)
+                    raw_obj = json.loads(cleaned)
+                    if isinstance(raw_obj, dict):
+                        normalized = self._normalize_json_payload(raw_obj, response_model)
+                        parsed = response_model.model_validate(normalized)
+                    else:
+                        parsed = response_model.model_validate(raw_obj)
                     self.last_model_used = model
                     logger.info(
                         "LLM complete_json succeeded with model=%s (attempt %d)",
