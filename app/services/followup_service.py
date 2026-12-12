@@ -1,0 +1,648 @@
+"""Automated follow-up scheduler, demo fast-forward, and voice fallback handler."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional, Union
+from uuid import uuid4
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import BusinessConfig, load_business_config
+from app.db.models import ContactMirror, Conversation, FollowUp, utcnow
+from app.db.session import normalize_phone
+from app.integrations.kipps_client import KippsClient, get_kipps_client
+from app.models.schemas import (
+    ConversationSummary,
+    FollowUpChannel,
+    FollowUpStatus,
+    Intent,
+    KippsContact,
+    LeadStage,
+)
+
+_ACTIVE_FOLLOWUP_STAGES = frozenset(
+    {
+        LeadStage.QUALIFIED,
+        LeadStage.QUOTATION_SENT,
+        LeadStage.NEGOTIATION,
+    }
+)
+
+_VOICE_REENGAGED_ADVANCE_FROM = frozenset(
+    {
+        LeadStage.NEW_LEAD,
+        LeadStage.QUALIFIED,
+        LeadStage.QUOTATION_SENT,
+    }
+)
+
+_VOICE_FAILURE_OUTCOMES = frozenset(
+    {
+        "missed_call",
+        "call_cut",
+        "voicemail",
+        "picked_unanswered",
+        "failed",
+    }
+)
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """Normalize naive or aware datetimes to UTC for safe SQLite/Postgres comparisons."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _serialize_followup(row: FollowUp) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "phone": row.phone,
+        "step_number": row.step_number,
+        "channel": row.channel,
+        "scheduled_for": _as_utc(row.scheduled_for).isoformat(),
+        "message_template": row.message_template,
+        "status": row.status,
+        "created_at": _as_utc(row.created_at).isoformat(),
+        "executed_at": _as_utc(row.executed_at).isoformat() if row.executed_at else None,
+    }
+
+
+def _localized_step1_message(language: str, context: dict[str, Any]) -> str:
+    name = context.get("customer_name") or "Customer"
+    product = context.get("product_name") or "our furniture products"
+    quote_id = context.get("quote_id")
+    payment_link_generated = bool(context.get("payment_link_generated"))
+    appointment_booked = bool(context.get("appointment_booked"))
+
+    if payment_link_generated:
+        pay_url = context.get("payment_url") or ""
+        amt = context.get("amount_inr")
+        amt_str = f"₹{amt}" if amt is not None else "your order"
+        if language == "hi":
+            return (
+                f"नमस्ते {name}, आपका {amt_str} का भुगतान अभी लंबित है। "
+                f"कृपया इस लिंक से भुगतान पूरा करें: {pay_url}"
+            ).strip()
+        if language == "mr":
+            return (
+                f"नमस्कार {name}, तुमचे {amt_str} चे पेमेंट अद्याप प्रलंबित आहे. "
+                f"कृपया या लिंकवरून पेमेंट पूर्ण करा: {pay_url}"
+            ).strip()
+        return (
+            f"Hi {name}, gentle reminder that your payment of {amt_str} is pending. "
+            f"You can complete it anytime via: {pay_url}"
+        ).strip()
+
+    if appointment_booked:
+        slot = context.get("slot") or "your scheduled slot"
+        apt_id = context.get("appointment_id") or ""
+        apt_part = f" ({apt_id})" if apt_id else ""
+        if language == "hi":
+            return (
+                f"नमस्ते {name}, आपकी शोरूम विज़िट{apt_part} {slot} के लिए निर्धारित है। "
+                "हम आपका स्वागत करने के लिए उत्सुक हैं!"
+            )
+        if language == "mr":
+            return (
+                f"नमस्कार {name}, तुमची शोरूम भेट{apt_part} {slot} साठी निश्चित केली आहे. "
+                "आम्ही तुमच्या स्वागतासाठी उत्सुक आहोत!"
+            )
+        return (
+            f"Hi {name}, reminder for your showroom appointment{apt_part} at {slot}. "
+            "Reply here if you need to reschedule!"
+        )
+
+    quote_part_en = f" (Quote {quote_id})" if quote_id else ""
+    quote_part_hi = f" (कोटेशन {quote_id})" if quote_id else ""
+    quote_part_mr = f" (कोटेशन {quote_id})" if quote_id else ""
+
+    if language == "hi":
+        return (
+            f"नमस्ते {name}, {product}{quote_part_hi} के लिए आपकी पूछताछ पर विनम्र अनुस्मारक। "
+            "क्या आप ऑर्डर आगे बढ़ाना चाहेंगे या कोई प्रश्न है?"
+        )
+    if language == "mr":
+        return (
+            f"नमस्कार {name}, {product}{quote_part_mr} साठीच्या तुमच्या चौकशीबाबत नम्र आठवण. "
+            "तुम्हाला ऑर्डर पुढे न्यायची आहे का किंवा काही प्रश्न आहेत का?"
+        )
+    return (
+        f"Hi {name}, following up on your interest in {product}{quote_part_en}. "
+        "Let us know if you have any questions or would like to proceed!"
+    )
+
+
+def _localized_step2_message(language: str, context: dict[str, Any]) -> str:
+    name = context.get("customer_name") or "Customer"
+    product = context.get("product_name") or "your selected items"
+    quote_id = context.get("quote_id")
+    quote_part = f" ({quote_id})" if quote_id else ""
+
+    if language == "hi":
+        return (
+            f"नमस्ते {name}, {product}{quote_part} का स्टॉक तेज़ी से बुक हो रहा है। "
+            "अपनी डिलीवरी प्राथमिकता सुरक्षित करने के लिए कृपया हमें बताएं।"
+        )
+    if language == "mr":
+        return (
+            f"नमस्कार {name}, {product}{quote_part} चा स्टॉक वेगाने बुक होत आहे. "
+            "तुमची डिलिव्हरी प्राधान्याने निश्चित करण्यासाठी कृपया आम्हाला कळवा."
+        )
+    return (
+        f"Hi {name}, inventory for {product}{quote_part} is moving quickly. "
+        "Reply if you'd like us to hold stock or schedule a showroom visit."
+    )
+
+
+class FollowUpService:
+    """Manages persistent multi-step follow-up sequences, fast-forward demos, and voice callbacks."""
+
+    def __init__(
+        self,
+        db: Session,
+        kipps_client: Optional[KippsClient] = None,
+        business_config: Optional[BusinessConfig] = None,
+    ) -> None:
+        self.db = db
+        self.kipps_client = kipps_client or get_kipps_client(db)
+        self.config = business_config or load_business_config()
+
+    def _count_pending(self, norm_phone: str) -> int:
+        stmt = select(func.count(FollowUp.id)).where(
+            FollowUp.phone == norm_phone,
+            FollowUp.status == FollowUpStatus.PENDING.value,
+        )
+        return int(self.db.scalar(stmt) or 0)
+
+    def _get_contact_stage(self, norm_phone: str) -> LeadStage:
+        mirror = self.db.get(ContactMirror, norm_phone)
+        if mirror is not None:
+            try:
+                contact = KippsContact.model_validate_json(mirror.data_json)
+                return contact.stage
+            except Exception:
+                pass
+        conv = self.db.scalar(
+            select(Conversation)
+            .where(Conversation.phone == norm_phone)
+            .order_by(Conversation.updated_at.desc())
+        )
+        if conv is not None:
+            try:
+                return LeadStage(conv.stage)
+            except ValueError:
+                pass
+        return LeadStage.QUALIFIED
+
+    def _build_owner_summary(self, norm_phone: str, fallback_brief: str) -> ConversationSummary:
+        conv = self.db.scalar(
+            select(Conversation)
+            .where(Conversation.phone == norm_phone)
+            .order_by(Conversation.updated_at.desc())
+        )
+        if conv is not None and conv.summary_json:
+            try:
+                existing = ConversationSummary.model_validate_json(conv.summary_json)
+                return existing.model_copy(
+                    update={
+                        "next_best_action": "Owner attention required: follow up directly with inactive/escalated lead.",
+                        "owner_brief": f"{existing.owner_brief} | {fallback_brief}".strip(" |"),
+                    }
+                )
+            except Exception:
+                pass
+
+        stage = self._get_contact_stage(norm_phone)
+        mirror = self.db.get(ContactMirror, norm_phone)
+        budget = None
+        products: list[str] = []
+        lead_score = 70
+        if mirror is not None:
+            try:
+                contact = KippsContact.model_validate_json(mirror.data_json)
+                budget = contact.budget_inr
+                if contact.interested_product:
+                    products = [contact.interested_product]
+                lead_score = contact.lead_score
+            except Exception:
+                pass
+
+        return ConversationSummary(
+            intent=Intent.PRODUCT_ENQUIRY,
+            budget_inr=budget,
+            products=products,
+            actions_taken=["owner_alert_triggered"],
+            lead_score=lead_score,
+            next_best_action="Owner attention required: call or message lead directly.",
+            current_stage=stage,
+            sentiment="neutral",
+            owner_brief=fallback_brief,
+        )
+
+    def cancel_pending_followups(
+        self, phone: str, reason: str = "customer_replied"
+    ) -> int:
+        """Cancel all PENDING follow-up jobs for a phone number."""
+        norm_phone = normalize_phone(phone)
+        rows = list(
+            self.db.scalars(
+                select(FollowUp).where(
+                    FollowUp.phone == norm_phone,
+                    FollowUp.status == FollowUpStatus.PENDING.value,
+                )
+            )
+        )
+        if not rows:
+            return 0
+
+        now = utcnow()
+        for row in rows:
+            row.status = FollowUpStatus.CANCELLED.value
+            row.executed_at = now
+        self.db.commit()
+        return len(rows)
+
+    def schedule_sequence(
+        self,
+        phone: str,
+        stage: Union[LeadStage, str],
+        language: str,
+        context: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Schedule the multi-step WhatsApp -> Voice -> Owner Alert follow-up sequence."""
+        norm_phone = normalize_phone(phone)
+        self.cancel_pending_followups(norm_phone, reason="rescheduled")
+
+        lead_stage = stage if isinstance(stage, LeadStage) else LeadStage(str(stage))
+        if lead_stage in (LeadStage.WON, LeadStage.LOST):
+            return []
+
+        payment_link_generated = bool(context.get("payment_link_generated"))
+        appointment_booked = bool(context.get("appointment_booked"))
+        if lead_stage not in _ACTIVE_FOLLOWUP_STAGES and not (
+            payment_link_generated or appointment_booked
+        ):
+            return []
+
+        lang = (language or "en").strip().lower()
+        if lang not in ("en", "hi", "mr"):
+            lang = "en"
+
+        now = utcnow()
+        step1_hours = 12 if (payment_link_generated or appointment_booked) else 24
+        step1_msg = _localized_step1_message(lang, context)
+        step2_msg = _localized_step2_message(lang, context)
+
+        customer_name = context.get("customer_name") or "Customer"
+        product_name = context.get("product_name") or "Furniture Enquiry"
+        quote_id = context.get("quote_id")
+        voice_script_context = {
+            "customer_name": customer_name,
+            "language": lang,
+            "product": product_name,
+            "quote_id": quote_id,
+            "total_inr": context.get("total_inr"),
+            "stage": lead_stage.value,
+            "business_name": self.config.business_name,
+        }
+        owner_alert_msg = (
+            f"Inactive high-value lead alert for {customer_name} ({norm_phone}). "
+            f"Stage: {lead_stage.value}, Product: {product_name}, "
+            f"Quote: {quote_id or 'N/A'}."
+        )
+
+        specs = [
+            (
+                1,
+                FollowUpChannel.WHATSAPP.value,
+                now + timedelta(hours=step1_hours),
+                step1_msg,
+            ),
+            (
+                2,
+                FollowUpChannel.WHATSAPP.value,
+                now + timedelta(hours=48),
+                step2_msg,
+            ),
+            (
+                3,
+                FollowUpChannel.VOICE.value,
+                now + timedelta(hours=72),
+                json.dumps(voice_script_context, ensure_ascii=False),
+            ),
+            (
+                4,
+                FollowUpChannel.OWNER_ALERT.value,
+                now + timedelta(hours=76),
+                owner_alert_msg,
+            ),
+        ]
+
+        created_rows: list[FollowUp] = []
+        for step_num, channel, scheduled_for, template in specs:
+            row = FollowUp(
+                id=f"fu_{uuid4().hex[:12]}",
+                phone=norm_phone,
+                step_number=step_num,
+                channel=channel,
+                scheduled_for=scheduled_for,
+                message_template=template,
+                status=FollowUpStatus.PENDING.value,
+            )
+            self.db.add(row)
+            created_rows.append(row)
+
+        self.db.commit()
+        return [_serialize_followup(row) for row in created_rows]
+
+    def execute_followup_job(self, job_id: Union[str, int]) -> dict[str, Any]:
+        """Execute a single PENDING follow-up job by ID and return an execution receipt."""
+        job = self.db.get(FollowUp, str(job_id))
+        if job is None:
+            raise ValueError(f"FollowUp job {job_id!r} not found")
+
+        if job.status != FollowUpStatus.PENDING.value:
+            return {
+                "job_id": job.id,
+                "step_number": job.step_number,
+                "channel": job.channel,
+                "status": job.status,
+                "phone": job.phone,
+                "skipped": True,
+                "action_result": None,
+                "remaining_pending": self._count_pending(job.phone),
+            }
+
+        current_stage = self._get_contact_stage(job.phone)
+        action_result: Any = None
+
+        if job.channel == FollowUpChannel.WHATSAPP.value:
+            action_result = self.kipps_client.send_whatsapp_message(
+                job.phone, job.message_template
+            )
+            self.kipps_client.update_stage_and_tags(
+                phone=job.phone,
+                stage=current_stage,
+                add_tags=[f"Follow-up Sent (Step {job.step_number})"],
+                custom_fields={"last_followup_step": job.step_number},
+            )
+            job.status = FollowUpStatus.SENT.value
+
+        elif job.channel == FollowUpChannel.VOICE.value:
+            try:
+                script_context = json.loads(job.message_template)
+                if not isinstance(script_context, dict):
+                    script_context = {"script": job.message_template}
+            except json.JSONDecodeError:
+                script_context = {"script": job.message_template}
+
+            try:
+                action_result = self.kipps_client.trigger_voice_call(
+                    job.phone, script_context
+                )
+                self.kipps_client.update_stage_and_tags(
+                    phone=job.phone,
+                    stage=current_stage,
+                    add_tags=["Voice Fallback Triggered"],
+                    custom_fields={"last_followup_step": job.step_number},
+                )
+            except Exception as exc:
+                action_result = {
+                    "channel": "voice",
+                    "phone": job.phone,
+                    "status": "voice_skipped_or_blocked",
+                    "error": str(exc),
+                }
+            job.status = FollowUpStatus.SENT.value
+
+        elif job.channel == FollowUpChannel.OWNER_ALERT.value:
+            summary = self._build_owner_summary(job.phone, job.message_template)
+            action_result = self.kipps_client.handoff_to_human(job.phone, summary)
+            self.kipps_client.update_stage_and_tags(
+                phone=job.phone,
+                stage=current_stage,
+                add_tags=["Inactive Lead Escalated"],
+                custom_fields={"inactive_lead_escalated": True},
+            )
+            conv = self.db.scalar(
+                select(Conversation)
+                .where(Conversation.phone == job.phone)
+                .order_by(Conversation.updated_at.desc())
+            )
+            if conv is not None:
+                conv.escalated = True
+                conv.summary_json = summary.model_dump_json()
+            job.status = FollowUpStatus.ESCALATED.value
+
+        else:
+            job.status = FollowUpStatus.SENT.value
+            action_result = {"status": "unknown_channel_noop", "channel": job.channel}
+
+        job.executed_at = utcnow()
+        self.db.commit()
+
+        return {
+            "job_id": job.id,
+            "step_number": job.step_number,
+            "channel": job.channel,
+            "status": job.status,
+            "phone": job.phone,
+            "action_result": action_result,
+            "remaining_pending": self._count_pending(job.phone),
+        }
+
+    def run_due_followups(
+        self, now: Optional[datetime] = None
+    ) -> list[dict[str, Any]]:
+        """Execute all PENDING follow-up jobs whose scheduled_for <= now."""
+        effective_now = _as_utc(now or utcnow())
+        pending_rows = list(
+            self.db.scalars(
+                select(FollowUp)
+                .where(FollowUp.status == FollowUpStatus.PENDING.value)
+                .order_by(FollowUp.scheduled_for.asc(), FollowUp.step_number.asc())
+            )
+        )
+        due_rows = [
+            row for row in pending_rows if _as_utc(row.scheduled_for) <= effective_now
+        ]
+        receipts: list[dict[str, Any]] = []
+        for row in due_rows:
+            receipts.append(self.execute_followup_job(row.id))
+        return receipts
+
+    def fast_forward_next(self, phone: str, steps: int = 1) -> list[dict[str, Any]]:
+        """Demo clock accelerator: immediately execute the next `steps` PENDING jobs for `phone`."""
+        if steps < 1:
+            raise ValueError("steps must be at least 1")
+        norm_phone = normalize_phone(phone)
+        pending_rows = list(
+            self.db.scalars(
+                select(FollowUp)
+                .where(
+                    FollowUp.phone == norm_phone,
+                    FollowUp.status == FollowUpStatus.PENDING.value,
+                )
+                .order_by(FollowUp.step_number.asc(), FollowUp.scheduled_for.asc())
+                .limit(steps)
+            )
+        )
+        if not pending_rows:
+            return []
+
+        receipts: list[dict[str, Any]] = []
+        for row in pending_rows:
+            receipts.append(self.execute_followup_job(row.id))
+        return receipts
+
+    def handle_voice_outcome(
+        self,
+        phone: str,
+        outcome: str,
+        transcript: Optional[str] = None,
+        call_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Process Kipps Voice Agent post-call webhook outcome."""
+        norm_phone = normalize_phone(phone)
+        outcome_norm = (outcome or "").strip().lower()
+        if not outcome_norm:
+            raise ValueError("Voice outcome must be non-empty")
+
+        contact = self.kipps_client.get_contact_by_phone(norm_phone)
+        if contact is None:
+            contact = self.kipps_client.upsert_contact(
+                KippsContact(phone=norm_phone, stage=LeadStage.QUALIFIED)
+            )
+        current_stage = contact.stage
+
+        conv = self.db.scalar(
+            select(Conversation)
+            .where(Conversation.phone == norm_phone)
+            .order_by(Conversation.updated_at.desc())
+        )
+        messages: list[dict[str, Any]] = []
+        if conv is not None:
+            try:
+                loaded = json.loads(conv.messages_json or "[]")
+                if isinstance(loaded, list):
+                    messages = loaded
+            except json.JSONDecodeError:
+                messages = []
+
+        voice_note_text = (
+            f"[Voice Call Outcome: {outcome_norm}]"
+            + (f" (call_id={call_id})" if call_id else "")
+            + (f" Summary: {transcript}" if transcript else "")
+        )
+        messages.append(
+            {
+                "role": "system",
+                "channel": "voice",
+                "outcome": outcome_norm,
+                "call_id": call_id,
+                "text": voice_note_text,
+                "timestamp": utcnow().isoformat(),
+            }
+        )
+
+        if outcome_norm == "success":
+            cancelled = self.cancel_pending_followups(
+                norm_phone, reason="voice_reengaged"
+            )
+            target_stage = (
+                LeadStage.NEGOTIATION
+                if current_stage in _VOICE_REENGAGED_ADVANCE_FROM
+                else current_stage
+            )
+            updated_contact = self.kipps_client.update_stage_and_tags(
+                phone=norm_phone,
+                stage=target_stage,
+                add_tags=["Voice Re-engaged"],
+                custom_fields={
+                    "last_voice_outcome": outcome_norm,
+                    "last_voice_call_id": call_id,
+                    "last_voice_transcript": transcript,
+                },
+            )
+            if conv is None:
+                conv = Conversation(
+                    id=f"conv_{uuid4().hex[:12]}",
+                    phone=norm_phone,
+                    stage=target_stage.value,
+                    language="en",
+                    messages_json=json.dumps(messages, ensure_ascii=False),
+                    trace_json="[]",
+                    summary_json=None,
+                    escalated=False,
+                )
+                self.db.add(conv)
+            else:
+                conv.stage = target_stage.value
+                conv.messages_json = json.dumps(messages, ensure_ascii=False)
+            self.db.commit()
+
+            return {
+                "phone": norm_phone,
+                "outcome": outcome_norm,
+                "action": "voice_reengaged",
+                "stage": target_stage.value,
+                "cancelled_followups": cancelled,
+                "escalated": False,
+                "tags_applied": ["Voice Re-engaged"],
+                "contact": updated_contact.model_dump(mode="json"),
+            }
+
+        # Failed / unanswered voice call -> immediate OWNER_ALERT & cancel remaining pending
+        failure_brief = (
+            f"Voice fallback outcome '{outcome_norm}' for {norm_phone}"
+            + (f" (call_id={call_id})" if call_id else "")
+            + (f". Notes: {transcript}" if transcript else ".")
+        )
+        summary = self._build_owner_summary(norm_phone, failure_brief)
+        handoff_result = self.kipps_client.handoff_to_human(norm_phone, summary)
+        updated_contact = self.kipps_client.update_stage_and_tags(
+            phone=norm_phone,
+            stage=current_stage,
+            add_tags=["Voice Unanswered"],
+            custom_fields={
+                "last_voice_outcome": outcome_norm,
+                "last_voice_call_id": call_id,
+            },
+        )
+        cancelled = self.cancel_pending_followups(
+            norm_phone, reason=f"voice_{outcome_norm}"
+        )
+
+        if conv is None:
+            conv = Conversation(
+                id=f"conv_{uuid4().hex[:12]}",
+                phone=norm_phone,
+                stage=current_stage.value,
+                language="en",
+                messages_json=json.dumps(messages, ensure_ascii=False),
+                trace_json="[]",
+                summary_json=summary.model_dump_json(),
+                escalated=True,
+            )
+            self.db.add(conv)
+        else:
+            conv.messages_json = json.dumps(messages, ensure_ascii=False)
+            conv.summary_json = summary.model_dump_json()
+            conv.escalated = True
+        self.db.commit()
+
+        return {
+            "phone": norm_phone,
+            "outcome": outcome_norm,
+            "action": "owner_alert_escalated",
+            "stage": current_stage.value,
+            "cancelled_followups": cancelled,
+            "escalated": True,
+            "tags_applied": ["Voice Unanswered"],
+            "handoff_result": handoff_result,
+            "contact": updated_contact.model_dump(mode="json"),
+        }
