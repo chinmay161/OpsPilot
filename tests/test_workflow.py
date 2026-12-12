@@ -162,6 +162,7 @@ def test_bulk_purchase_journey_multiturn(db_session, mock_settings: Settings) ->
         "analyze_and_qualify",
         "execute_business_action",
         "crm_update",
+        "schedule_followups",
         "generate_summary",
         "compose_reply",
         "persist_and_send",
