@@ -26,4 +26,6 @@ class OpsPilotState(TypedDict, total=False):
     summary: dict[str, Any]
     reply_text: str
     kipps_agent_directives: dict[str, Any]
+    scheduled_followups: list[dict[str, Any]]
+    cancelled_followups_count: int
     trace: list[dict[str, Any]]

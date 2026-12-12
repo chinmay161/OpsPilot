@@ -31,6 +31,7 @@ from app.models.schemas import (
     QualificationResult,
 )
 from app.services.business_actions import BusinessActionsService
+from app.services.followup_service import FollowUpService
 from app.services.llm_client import LLMClient
 
 _ACTIONABLE_INTENTS = frozenset(
@@ -325,6 +326,11 @@ def build_opspilot_graph(
             raise RuntimeError("Database session is required for BusinessActionsService")
         return BusinessActionsService(db, business_config=biz_cfg)
 
+    def _get_followups() -> FollowUpService:
+        if db is None:
+            raise RuntimeError("Database session is required for FollowUpService")
+        return FollowUpService(db=db, kipps_client=_get_kipps(), business_config=biz_cfg)
+
     def receive_message(state: OpsPilotState) -> dict[str, Any]:
         t0 = time.perf_counter()
         assert db is not None, "Database session is required to execute workflow"
@@ -348,13 +354,20 @@ def build_opspilot_graph(
                 "escalated": False,
                 "escalation_reason": None,
                 "reply_text": "",
+                "scheduled_followups": [],
+                "cancelled_followups_count": 0,
                 "kipps_agent_directives": {
                     "should_assign_human": False,
                     "tags_to_apply": [],
                     "owner_notification_text": None,
+                    "next_followup_at": None,
                 },
                 "trace": trace,
             }
+
+        cancelled_count = _get_followups().cancel_pending_followups(
+            norm_phone, reason="customer_replied"
+        )
 
         conv = db.scalar(
             select(Conversation)
@@ -375,7 +388,7 @@ def build_opspilot_graph(
             "receive_message",
             t0,
             "ok",
-            f"Normalized {norm_phone}; loaded {len(history)} prior messages",
+            f"Normalized {norm_phone}; loaded {len(history)} prior messages; cancelled {cancelled_count} pending follow-ups",
         )
         return {
             "normalized_phone": norm_phone,
@@ -386,6 +399,8 @@ def build_opspilot_graph(
             "escalated": False,
             "escalation_reason": None,
             "business_action_result": {},
+            "scheduled_followups": [],
+            "cancelled_followups_count": cancelled_count,
             "trace": trace,
         }
 
@@ -890,12 +905,15 @@ def build_opspilot_graph(
     def route_after_crm(state: OpsPilotState) -> str:
         if state.get("escalated"):
             return "handle_escalation"
-        return "generate_summary"
+        return "schedule_followups"
 
     def handle_escalation(state: OpsPilotState) -> dict[str, Any]:
         t0 = time.perf_counter()
         kipps = _get_kipps()
         norm_phone = state["normalized_phone"]
+        cancelled = _get_followups().cancel_pending_followups(
+            norm_phone, reason="escalated_to_human"
+        )
         actions_taken = list(state.get("actions_taken") or [])
         if "human_handoff_triggered" not in actions_taken:
             actions_taken.append("human_handoff_triggered")
@@ -909,11 +927,69 @@ def build_opspilot_graph(
             "handle_escalation",
             t0,
             "escalated",
-            f"Human handoff triggered ({state.get('escalation_reason')})",
+            f"Human handoff triggered ({state.get('escalation_reason')}); cancelled {cancelled} follow-ups",
         )
         return {
             "actions_taken": actions_taken,
             "summary": summary_obj.model_dump(mode="json"),
+            "scheduled_followups": [],
+            "cancelled_followups_count": (state.get("cancelled_followups_count") or 0) + cancelled,
+            "trace": trace,
+        }
+
+    def schedule_followups(state: OpsPilotState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        norm_phone = state["normalized_phone"]
+        qual = state.get("qualification") or {}
+        contact = state.get("contact") or {}
+        action_res = state.get("business_action_result") or {}
+        actions_taken = list(state.get("actions_taken") or [])
+        event = state.get("event") or {}
+        language = str(qual.get("language") or "en").lower()
+        new_stage_str = str(state.get("new_stage") or LeadStage.NEW_LEAD.value)
+        new_stage = LeadStage(new_stage_str)
+
+        payment_link_generated = "payment_link_generated" in actions_taken
+        appointment_booked = "appointment_booked" in actions_taken
+
+        scheduled: list[dict[str, Any]] = []
+        if new_stage in (
+            LeadStage.QUALIFIED,
+            LeadStage.QUOTATION_SENT,
+            LeadStage.NEGOTIATION,
+        ) or payment_link_generated or appointment_booked:
+            product_names = _extract_product_names(action_res, contact)
+            context = {
+                "customer_name": contact.get("name") or event.get("sender_name") or "Customer",
+                "product_name": product_names[0] if product_names else contact.get("interested_product") or "Furniture Enquiry",
+                "quote_id": action_res.get("quote_id"),
+                "total_inr": action_res.get("total_inr"),
+                "payment_link_generated": payment_link_generated,
+                "payment_url": action_res.get("payment_url"),
+                "amount_inr": action_res.get("amount_inr"),
+                "appointment_booked": appointment_booked,
+                "slot": action_res.get("slot"),
+                "appointment_id": action_res.get("appointment_id"),
+            }
+            scheduled = _get_followups().schedule_sequence(
+                phone=norm_phone,
+                stage=new_stage,
+                language=language,
+                context=context,
+            )
+            if scheduled:
+                actions_taken.append(f"followups_scheduled:{len(scheduled)}")
+
+        trace = _append_trace(
+            state,
+            "schedule_followups",
+            t0,
+            "ok",
+            f"Scheduled {len(scheduled)} follow-ups (stage={new_stage.value}, lang={language})",
+        )
+        return {
+            "scheduled_followups": scheduled,
+            "actions_taken": actions_taken,
             "trace": trace,
         }
 
@@ -1015,10 +1091,13 @@ def build_opspilot_graph(
             if isinstance(summary, dict):
                 summary["actions_taken"] = list(actions_taken)
 
+        scheduled = state.get("scheduled_followups") or []
+        next_followup_at = scheduled[0]["scheduled_for"] if scheduled else None
         directives = {
             "should_assign_human": escalated,
             "tags_to_apply": tags_to_apply,
             "owner_notification_text": summary.get("owner_brief") if escalated else None,
+            "next_followup_at": next_followup_at,
         }
 
         trace = _append_trace(
@@ -1077,6 +1156,7 @@ def build_opspilot_graph(
     graph.add_node("execute_business_action", execute_business_action)
     graph.add_node("crm_update", crm_update)
     graph.add_node("handle_escalation", handle_escalation)
+    graph.add_node("schedule_followups", schedule_followups)
     graph.add_node("generate_summary", generate_summary)
     graph.add_node("compose_reply", compose_reply)
     graph.add_node("persist_and_send", persist_and_send)
@@ -1105,10 +1185,11 @@ def build_opspilot_graph(
         route_after_crm,
         {
             "handle_escalation": "handle_escalation",
-            "generate_summary": "generate_summary",
+            "schedule_followups": "schedule_followups",
         },
     )
     graph.add_edge("handle_escalation", "generate_summary")
+    graph.add_edge("schedule_followups", "generate_summary")
     graph.add_edge("generate_summary", "compose_reply")
     graph.add_edge("compose_reply", "persist_and_send")
     graph.add_edge("persist_and_send", END)
@@ -1162,8 +1243,11 @@ def run_opspilot_turn(
                 "should_assign_human": False,
                 "tags_to_apply": [],
                 "owner_notification_text": None,
+                "next_followup_at": None,
             },
         ),
+        "scheduled_followups": final_state.get("scheduled_followups", []),
+        "cancelled_followups_count": final_state.get("cancelled_followups_count", 0),
         "summary": final_state.get("summary"),
         "trace": final_state.get("trace", []),
         "duplicate_ignored": bool(final_state.get("duplicate_ignored", False)),
