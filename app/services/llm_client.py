@@ -133,10 +133,7 @@ class LLMClient:
         """Generate a plain-text completion, failing over across configured models."""
         if self.settings.LLM_MODE == "mock":
             self.last_model_used = "mock"
-            snippet = " ".join(user_prompt.strip().split())[:120]
-            if snippet:
-                return f"[MOCK LLM RESPONSE] Acknowledged request: {snippet}"
-            return "[MOCK LLM RESPONSE] Request acknowledged."
+            return self._mock_complete_text(system_prompt, user_prompt)
 
         models = self.settings.llm_models_list
         if not models:
@@ -255,62 +252,353 @@ class LLMClient:
         return self._synthesize_model(response_model)
 
     @staticmethod
+    def _extract_section(prompt: str, header: str) -> Optional[str]:
+        """Extract text following a section header up to the next `---` delimiter or EOF."""
+        pattern = re.compile(
+            rf"{re.escape(header)}\s*\n?(.*?)(?:\n---|\Z)",
+            re.IGNORECASE | re.DOTALL,
+        )
+        match = pattern.search(prompt)
+        if match:
+            return match.group(1).strip()
+        return None
+
+    @staticmethod
     def _infer_language(text: str) -> str:
         if any("\u0900" <= ch <= "\u097f" for ch in text):
-            if any(word in text for word in ("आहे", "माहिती", "कृपया", "पुणे")):
+            marathi_markers = (
+                "पाहिजे",
+                "किती",
+                "दर",
+                "खुर्ची",
+                "खुर्च्या",
+                "सवलत",
+                "आहे",
+                "आहेत",
+                "माहिती",
+                "पुणे",
+                "मला",
+                "तुम्ही",
+                "ऑर्डरची",
+                "मिळेल",
+                "सांगा",
+                "घ्यायची",
+                "हवी",
+            )
+            if any(word in text for word in marathi_markers):
                 return "mr"
             return "hi"
         return "en"
 
     @staticmethod
-    def _infer_intent(text: str) -> Intent:
+    def _extract_product_query(text: str) -> Optional[str]:
         lower = text.lower()
-        if any(kw in lower for kw in ("bulk", "wholesale", "units", "chairs", "desks")):
-            return Intent.BULK_PURCHASE
-        if any(kw in lower for kw in ("discount", "less", "offer", "bargain", "deal")):
+        sku_match = re.search(r"\b(AFS-[A-Z]{3}-\d{3})\b", text, re.IGNORECASE)
+        if sku_match:
+            return sku_match.group(1).upper()
+
+        mapping = (
+            (("chair", "chairs", "ergonomic", "ergopro", "mesh", "seating", "कुर्सी", "कुर्सियां", "खुर्ची", "खुर्च्या"), "chair"),
+            (("desk", "desks", "sit-stand", "standing", "motorized", "डेस्क"), "desk"),
+            (("table", "tables", "conference", "टेबल"), "table"),
+            (("sofa", "sofas", "lounge", "reception", "सोफा"), "sofa"),
+            (("workstation", "workstations", "cluster", "modular"), "workstation"),
+            (("cabinet", "cabinets", "storage"), "cabinet"),
+        )
+        for keywords, canonical in mapping:
+            if any(kw in lower for kw in keywords):
+                return canonical
+        return None
+
+    @staticmethod
+    def _extract_entities(msg: str, history_text: str = "") -> dict[str, Any]:
+        entities: dict[str, Any] = {}
+        lower = msg.lower()
+
+        sku_match = re.search(r"\b(AFS-[A-Z]{3}-\d{3})\b", msg, re.IGNORECASE)
+        if sku_match:
+            entities["sku"] = sku_match.group(1).upper()
+
+        order_match = re.search(r"\b((?:[A-Z]{2,5}-)?ORD-\d+)\b", msg, re.IGNORECASE)
+        if order_match:
+            entities["order_id"] = order_match.group(1).upper()
+
+        slot_match = re.search(r"\b(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?:\s*IST)?)\b", msg, re.IGNORECASE)
+        if slot_match:
+            raw_slot = " ".join(slot_match.group(1).split())
+            if not raw_slot.upper().endswith("IST"):
+                raw_slot = f"{raw_slot} IST"
+            entities["preferred_slot"] = raw_slot
+
+        disc_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत|टक्के)", lower)
+        if disc_match:
+            entities["discount_pct"] = float(disc_match.group(1))
+
+        # Parse budget in INR (handles Indian commas like 2,00,000, lakhs, or k)
+        budget_patterns = (
+            r"(?:₹|\brs\.?|\binr)\s*(\d[\d,]*(?:\.\d+)?)\s*(lakh|lakhs|lac|lacs|k)?",
+            r"\bbudget\s*(?:of|is|:|around|approx)?\s*(?:₹|\brs\.?|\binr)?\s*(\d[\d,]*(?:\.\d+)?)\s*(lakh|lakhs|lac|lacs|k)?",
+            r"\b(\d[\d,]*(?:\.\d+)?)\s*(lakh|lakhs|lac|lacs)\b",
+        )
+        for pat in budget_patterns:
+            bmatch = re.search(pat, lower)
+            if bmatch:
+                num = float(bmatch.group(1).replace(",", ""))
+                unit = (bmatch.group(2) or "").lower()
+                if unit in ("lakh", "lakhs", "lac", "lacs"):
+                    num *= 100000
+                elif unit == "k":
+                    num *= 1000
+                entities["budget_inr"] = int(round(num))
+                break
+
+        # Strip budget, slot, order_id, and discount spans before extracting quantity
+        scrubbed = msg
+        for pat in (
+            r"\b(?:[A-Z]{2,5}-)?ORD-\d+\b",
+            r"\b\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?:\s*IST)?\b",
+            r"\d+(?:\.\d+)?\s*(?:%|percent|प्रतिशत|टक्के)",
+            r"(?:₹|\brs\.?|\binr)\s*\d[\d,]*(?:\.\d+)?\s*(?:lakh|lakhs|lac|lacs|k)?",
+            r"\bbudget\s*(?:of|is|:|around|approx)?\s*(?:₹|\brs\.?|\binr)?\s*\d[\d,]*(?:\.\d+)?\s*(?:lakh|lakhs|lac|lacs|k)?",
+        ):
+            scrubbed = re.sub(pat, " ", scrubbed, flags=re.IGNORECASE)
+
+        qty_match = re.search(
+            r"\b(\d{1,4})\s*(?:units?|pcs?|pieces?|nos?|ergonomic\s+chairs?|office\s+chairs?|chairs?|desks?|tables?|sofas?|workstations?|cabinets?|कुर्सी|कुर्सियां|खुर्ची|खुर्च्या|टेबल|डेस्क)\b",
+            scrubbed.lower(),
+        )
+        if qty_match:
+            qty = int(qty_match.group(1))
+            if qty > 0:
+                entities["quantity"] = qty
+        else:
+            standalone_qty = re.search(
+                r"(?:qty|quantity|need|want|order|buy|for)\s+(\d{1,4})\b",
+                scrubbed.lower(),
+            )
+            if standalone_qty:
+                qty = int(standalone_qty.group(1))
+                if qty > 0:
+                    entities["quantity"] = qty
+
+        product = LLMClient._extract_product_query(msg)
+        if not product and history_text:
+            product = LLMClient._extract_product_query(history_text)
+        if product:
+            entities["product"] = product
+
+        for city in ("pune", "mumbai", "delhi", "bengaluru", "bangalore", "hyderabad", "chennai", "nagpur", "nashik"):
+            if re.search(rf"\b{city}\b", lower):
+                entities["city"] = city.title()
+                break
+
+        if any(
+            phrase in lower
+            for phrase in (
+                "confirm order",
+                "confirm the order",
+                "order confirmed",
+                "place the order",
+                "payment done",
+                "i have paid",
+                "already paid",
+            )
+        ):
+            entities["order_confirmed"] = True
+
+        return entities
+
+    @staticmethod
+    def _is_ambiguous_or_gibberish(msg: str, entities: dict[str, Any]) -> bool:
+        lower = msg.lower().strip()
+        if not lower:
+            return True
+
+        known_keywords = (
+            "bulk", "wholesale", "units", "pcs", "pieces",
+            "discount", "less", "offer", "bargain", "deal", "concession",
+            "appointment", "visit", "showroom", "slot", "book", "meeting", "demo",
+            "order", "track", "status", "delivery", "eta", "dispatch",
+            "payment", "upi", "pay", "invoice", "link",
+            "stock", "available", "availability", "inventory",
+            "chair", "chairs", "desk", "desks", "table", "tables", "sofa", "sofas",
+            "workstation", "cabinet", "furniture", "ergonomic", "ergopro",
+            "price", "cost", "quote", "quotation", "catalogue", "catalog",
+            "human", "manager", "owner", "agent", "representative", "escalate",
+            "urgent", "complaint", "damaged", "support",
+            # Hindi & Marathi cues
+            "कुर्सी", "कुर्सियां", "चाहिए", "ऑर्डर", "डिस्काउंट", "भाव", "स्टॉक", "पेमेंट", "अपॉइंटमेंट",
+            "पाहिजे", "किती", "दर", "खुर्ची", "खुर्च्या", "सवलत", "माहिती", "ऑर्डरची", "भेट", "शोरूम",
+        )
+        has_known_kw = any(kw in lower for kw in known_keywords)
+        has_entity = bool(
+            entities.get("sku")
+            or entities.get("order_id")
+            or entities.get("preferred_slot")
+            or entities.get("discount_pct") is not None
+            or entities.get("budget_inr") is not None
+            or entities.get("product")
+        )
+        if has_known_kw or has_entity:
+            return False
+
+        return True
+
+    @staticmethod
+    def _infer_intent(text: str, entities: Optional[dict[str, Any]] = None) -> Intent:
+        lower = text.lower()
+        ent = entities if entities is not None else LLMClient._extract_entities(text)
+
+        if ent.get("discount_pct") is not None or any(
+            kw in lower
+            for kw in ("discount", "less", "offer", "bargain", "deal", "concession", "डिस्काउंट", "छूट", "सवलत")
+        ):
             return Intent.DISCOUNT_REQUEST
-        if any(kw in lower for kw in ("appointment", "visit", "showroom", "slot", "book")):
+
+        if ent.get("preferred_slot") or any(
+            kw in lower
+            for kw in ("appointment", "visit", "showroom", "slot", "book", "meeting", "demo", "अपॉइंटमेंट", "मुलाकात", "भेट", "शोरूम")
+        ):
             return Intent.APPOINTMENT_BOOKING
-        if any(kw in lower for kw in ("order", "track", "status", "delivery", "eta")):
+
+        has_purchase_cue = bool(ent.get("quantity") and ent.get("product"))
+        if ent.get("order_id") or any(
+            kw in lower
+            for kw in ("order status", "track", "where is my order", "delivery", "eta", "dispatch", "स्टेटस", "डिलीवरी", "ऑर्डरची")
+        ) or ("order" in lower and not has_purchase_cue and "bulk" not in lower):
             return Intent.ORDER_STATUS
-        if any(kw in lower for kw in ("payment", "upi", "pay", "invoice", "link")):
+
+        if any(
+            kw in lower
+            for kw in ("payment", "upi", "pay", "invoice", "link", "पेमेंट", "यूपीआई", "लिंक")
+        ):
             return Intent.PAYMENT_ENQUIRY
-        if any(kw in lower for kw in ("stock", "available", "availability", "inventory")):
+
+        qty = ent.get("quantity")
+        budget = ent.get("budget_inr")
+        if (
+            any(kw in lower for kw in ("bulk", "wholesale", "बल्क", "थोक"))
+            or (isinstance(qty, int) and qty >= 5)
+            or (isinstance(budget, int) and budget >= 100000)
+        ):
+            return Intent.BULK_PURCHASE
+
+        if any(
+            kw in lower
+            for kw in ("stock", "available", "availability", "inventory", "स्टॉक", "उपलब्ध")
+        ):
             return Intent.INVENTORY_ENQUIRY
-        if any(kw in lower for kw in ("complaint", "support", "issue", "damaged", "help")):
+
+        if any(
+            kw in lower
+            for kw in ("complaint", "support", "issue", "damaged", "human", "manager", "owner", "escalate")
+        ):
             return Intent.GENERAL_SUPPORT
-        return Intent.PRODUCT_ENQUIRY
+
+        if ent.get("product") or any(
+            kw in lower
+            for kw in ("price", "cost", "quote", "quotation", "furniture", "catalogue", "catalog", "भाव", "किंमत", "दर", "चाहिए", "पाहिजे", "माहिती")
+        ):
+            return Intent.PRODUCT_ENQUIRY
+
+        return Intent.GENERAL_SUPPORT
 
     def _mock_qualification_result(self, user_prompt: str) -> QualificationResult:
-        lower = user_prompt.lower()
-        intent = self._infer_intent(user_prompt)
-        language = self._infer_language(user_prompt)
-        needs_escalation = any(
-            kw in lower for kw in ("urgent", "manager", "human", "escalate", "complaint")
+        current_msg = self._extract_section(user_prompt, "Current customer message:") or user_prompt
+        history_text = self._extract_section(user_prompt, "Conversation history:") or ""
+
+        language = self._infer_language(current_msg)
+        entities = self._extract_entities(current_msg, history_text=history_text)
+        entities["source"] = "mock"
+
+        lower = current_msg.lower()
+        explicit_escalation = any(
+            kw in lower
+            for kw in (
+                "urgent",
+                "manager",
+                "human",
+                "owner",
+                "representative",
+                "escalate",
+                "complaint",
+                "damaged",
+                "talk to someone",
+                "speak to someone",
+                "talk to a person",
+                "speak to a person",
+                "customer support",
+                "मैनेजर",
+                "इंसान",
+                "व्यवस्थापक",
+            )
         )
+
+        if self._is_ambiguous_or_gibberish(current_msg, entities) and not explicit_escalation:
+            return QualificationResult(
+                language=language,
+                intent=Intent.GENERAL_SUPPORT,
+                secondary_intents=[],
+                extracted_entities=entities,
+                budget_inr=None,
+                priority=Priority.MEDIUM,
+                confidence=0.45,
+                lead_score=30,
+                next_best_action="escalate_ambiguous_enquiry",
+                needs_escalation=True,
+                escalation_reason="Low confidence: ambiguous or unclear customer message",
+            )
+
+        intent = self._infer_intent(current_msg, entities=entities)
+        secondary_intents: list[Intent] = []
+        qty = entities.get("quantity")
+        if intent == Intent.DISCOUNT_REQUEST and (isinstance(qty, int) and qty >= 5 or "bulk" in lower):
+            secondary_intents.append(Intent.BULK_PURCHASE)
+
+        budget_inr = entities.get("budget_inr")
+        if budget_inr is None and intent == Intent.BULK_PURCHASE and isinstance(qty, int) and qty >= 10:
+            # Estimate indicative budget only when quantity is large and no budget was stated
+            budget_inr = None
+
+        discount_pct = entities.get("discount_pct")
+        discount_escalation = isinstance(discount_pct, (int, float)) and discount_pct > 10.0
+        needs_escalation = explicit_escalation or discount_escalation
+
+        reasons: list[str] = []
+        if explicit_escalation:
+            reasons.append("Customer requested urgent or human assistance")
+        if discount_escalation:
+            reasons.append(f"Requested {discount_pct}% discount exceeds auto-approval limit")
+
         priority = (
             Priority.HIGH
-            if needs_escalation or intent == Intent.BULK_PURCHASE
+            if needs_escalation
+            or intent == Intent.BULK_PURCHASE
+            or (isinstance(budget_inr, int) and budget_inr >= 100000)
             else Priority.MEDIUM
         )
-        lead_score = 80 if intent == Intent.BULK_PURCHASE else 65
+
+        if intent == Intent.BULK_PURCHASE or (isinstance(budget_inr, int) and budget_inr >= 100000):
+            lead_score = 88
+        elif intent in (Intent.DISCOUNT_REQUEST, Intent.APPOINTMENT_BOOKING, Intent.PAYMENT_ENQUIRY):
+            lead_score = 78
+        elif intent in (Intent.PRODUCT_ENQUIRY, Intent.INVENTORY_ENQUIRY, Intent.ORDER_STATUS):
+            lead_score = 70
+        else:
+            lead_score = 55
 
         return QualificationResult(
             language=language,
             intent=intent,
-            secondary_intents=[],
-            extracted_entities={"source": "mock"},
-            budget_inr=100000 if intent == Intent.BULK_PURCHASE else None,
+            secondary_intents=secondary_intents,
+            extracted_entities=entities,
+            budget_inr=budget_inr,
             priority=priority,
-            confidence=0.88,
+            confidence=0.90,
             lead_score=lead_score,
             next_best_action=f"handle_{intent.value.lower()}",
             needs_escalation=needs_escalation,
-            escalation_reason=(
-                "Customer requested urgent or human assistance"
-                if needs_escalation
-                else None
-            ),
+            escalation_reason="; ".join(reasons) if reasons else None,
         )
 
     def _mock_conversation_summary(self, user_prompt: str) -> ConversationSummary:
@@ -326,6 +614,152 @@ class LLMClient:
             sentiment="positive",
             owner_brief="Mock conversation summary generated for customer enquiry.",
         )
+
+    def _mock_complete_text(self, system_prompt: str, user_prompt: str) -> str:
+        """Return grounded mock text in en/hi/mr when invoked by compose_reply, else Phase 1 fallback."""
+        lang_match = re.search(r"^Target language:\s*(en|hi|mr)\b", user_prompt, re.IGNORECASE | re.MULTILINE)
+        if not lang_match:
+            snippet = " ".join(user_prompt.strip().split())[:120]
+            if snippet:
+                return f"[MOCK LLM RESPONSE] Acknowledged request: {snippet}"
+            return "[MOCK LLM RESPONSE] Request acknowledged."
+
+        language = lang_match.group(1).lower()
+        escalated_match = re.search(r"^Escalated:\s*(true|false)\b", user_prompt, re.IGNORECASE | re.MULTILINE)
+        escalated = bool(escalated_match and escalated_match.group(1).lower() == "true")
+
+        action_json_str = self._extract_section(user_prompt, "Business action result JSON:") or "{}"
+        try:
+            action_data: dict[str, Any] = json.loads(action_json_str)
+        except json.JSONDecodeError:
+            action_data = {}
+
+        escalation_notice = {
+            "en": "A specialist manager is reviewing your request and will get back to you shortly.",
+            "hi": "हमारे विशेषज्ञ और मैनेजर आपके अनुरोध की समीक्षा कर रहे हैं और शीघ्र ही आपसे संपर्क करेंगे।",
+            "mr": "आमचे तज्ज्ञ आणि व्यवस्थापक तुमच्या विनंतीचे पुनरावलोकन करत आहेत आणि लवकरच तुमच्याशी संपर्क साधतील.",
+        }[language]
+
+        parts: list[str] = []
+
+        if action_data.get("quote_id"):
+            qid = action_data["quote_id"]
+            prod = action_data.get("product_name", action_data.get("sku", "Product"))
+            qty = action_data.get("quantity", 1)
+            disc = action_data.get("discount_pct", 0)
+            gst = action_data.get("gst_inr", 0)
+            total = action_data.get("total_inr", 0)
+            if language == "hi":
+                parts.append(
+                    f"{prod} ({qty} नग) के लिए आपका कोटेशन {qid} तैयार है: छूट {disc}%, 18% GST ₹{gst}, कुल राशि ₹{total}।"
+                )
+            elif language == "mr":
+                parts.append(
+                    f"{prod} ({qty} नग) साठी तुमचे कोटेशन {qid} तयार आहे: सवलत {disc}%, 18% GST ₹{gst}, एकूण रक्कम ₹{total}."
+                )
+            else:
+                parts.append(
+                    f"Quotation {qid} for {qty}x {prod}: {disc}% discount, 18% GST ₹{gst}, total ₹{total}."
+                )
+
+        elif action_data.get("action") == "quotation_needs_details":
+            items = action_data.get("matching_items") or []
+            item_desc = ", ".join(
+                f"{it.get('name')} ({it.get('sku')}, ₹{it.get('unit_price_inr')}, stock {it.get('stock_qty')})"
+                for it in items[:3]
+            )
+            missing = ", ".join(action_data.get("missing_fields") or ["quantity"])
+            if language == "hi":
+                parts.append(f"सटीक कोटेशन के लिए कृपया {missing} बताएं। उपलब्ध उत्पाद: {item_desc or 'कैटलॉग उपलब्ध है'}।")
+            elif language == "mr":
+                parts.append(f"अचूक कोटेशनसाठी कृपया {missing} कळवा. उपलब्ध उत्पादने: {item_desc or 'कॅटलॉग उपलब्ध आहे'}.")
+            else:
+                parts.append(f"To prepare your exact quotation, please share the {missing}. Matching items: {item_desc or 'see catalogue'}.")
+
+        elif action_data.get("action") == "inventory_lookup":
+            items = action_data.get("items") or []
+            if items:
+                summary_str = "; ".join(
+                    f"{it['name']} (SKU {it['sku']}, ₹{it['unit_price_inr']}, stock: {it['stock_qty']})"
+                    for it in items[:4]
+                )
+                if language == "hi":
+                    parts.append(f"हमारे पास उपलब्ध उत्पाद: {summary_str}।")
+                elif language == "mr":
+                    parts.append(f"आमच्याकडे उपलब्ध उत्पादने: {summary_str}.")
+                else:
+                    parts.append(f"Here is what we currently have in stock: {summary_str}.")
+            else:
+                if language == "hi":
+                    parts.append("माफ़ कीजिए, इस खोज के लिए कोई उत्पाद नहीं मिला।")
+                elif language == "mr":
+                    parts.append("माफ करा, या शोधासाठी कोणतेही उत्पादन सापडले नाही.")
+                else:
+                    parts.append("Sorry, I could not find matching items for that query.")
+
+        elif action_data.get("appointment_id"):
+            aid = action_data["appointment_id"]
+            slot = action_data.get("slot")
+            if language == "hi":
+                parts.append(f"आपकी शोरूम विज़िट ({aid}) {slot} के लिए कन्फर्म हो गई है।")
+            elif language == "mr":
+                parts.append(f"तुमची शोरूम भेट ({aid}) {slot} साठी निश्चित झाली आहे.")
+            else:
+                parts.append(f"Your showroom appointment {aid} is confirmed for {slot}.")
+
+        elif action_data.get("action") == "appointment_slots_offered":
+            slots = ", ".join(action_data.get("available_slots") or [])
+            if language == "hi":
+                parts.append(f"कृपया शोरूम विज़िट के लिए एक स्लॉट चुनें: {slots}।")
+            elif language == "mr":
+                parts.append(f"कृपया शोरूम भेटीसाठी यापैकी एक वेळ निवडा: {slots}.")
+            else:
+                parts.append(f"Please choose one of our available showroom slots: {slots}.")
+
+        elif "found" in action_data and ("order" in action_data or action_data.get("action") == "payment_link_unavailable"):
+            if action_data.get("found") and action_data.get("order"):
+                ord_obj = action_data["order"]
+                oid = ord_obj.get("order_id")
+                ostatus = ord_obj.get("status")
+                eta = ord_obj.get("eta")
+                amt = ord_obj.get("amount_inr")
+                if language == "hi":
+                    parts.append(f"ऑर्डर {oid} की स्थिति {ostatus} है (अनुमानित डिलीवरी: {eta}, राशि: ₹{amt})।")
+                elif language == "mr":
+                    parts.append(f"ऑर्डर {oid} ची स्थिती {ostatus} आहे (अंदाजे डिलिव्हरी: {eta}, रक्कम: ₹{amt}).")
+                else:
+                    parts.append(f"Order {oid} is currently {ostatus} (ETA: {eta}, amount: ₹{amt}).")
+            else:
+                if language == "hi":
+                    parts.append("इस नंबर पर कोई संबंधित ऑर्डर या लंबित भुगतान नहीं मिला।")
+                elif language == "mr":
+                    parts.append("या नंबरवर कोणताही संबंधित ऑर्डर किंवा प्रलंबित पेमेंट आढळले नाही.")
+                else:
+                    parts.append("No matching order or open quotation was found for this phone number.")
+
+        elif action_data.get("payment_url"):
+            url = action_data["payment_url"]
+            amt = action_data.get("amount_inr")
+            ref = action_data.get("reference_id")
+            if language == "hi":
+                parts.append(f"संदर्भ {ref} के लिए ₹{amt} का भुगतान लिंक: {url}")
+            elif language == "mr":
+                parts.append(f"संदर्भ {ref} साठी ₹{amt} चा पेमेंट लिंक: {url}")
+            else:
+                parts.append(f"Payment link for {ref} (₹{amt}): {url}")
+
+        if escalated:
+            parts.append(escalation_notice)
+
+        if not parts:
+            if language == "hi":
+                parts.append("संपर्क करने के लिए धन्यवाद! कृपया बताएं कि हम आपकी किस प्रकार सहायता कर सकते हैं।")
+            elif language == "mr":
+                parts.append("संपर्क साधल्याबद्दल धन्यवाद! आम्ही तुम्हाला कशी मदत करू शकतो ते सांगा.")
+            else:
+                parts.append("Thank you for reaching out! How can we assist you today?")
+
+        return " ".join(parts)
 
     def _synthesize_model(self, model_cls: Type[T], depth: int = 0) -> T:
         """Dynamically construct valid field values for an arbitrary Pydantic v2 model."""
