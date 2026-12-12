@@ -72,6 +72,7 @@ def _serialize_quotation(row: Quotation) -> dict[str, Any]:
         "gst_inr": float(row.gst_inr),
         "total_inr": float(row.total_inr),
         "status": row.status,
+        "pdf_url": f"/api/v1/quotations/{row.quote_id}/pdf",
         "created_at": _as_utc(row.created_at).isoformat(),
     }
 

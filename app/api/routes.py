@@ -9,12 +9,12 @@ from decimal import Decimal
 from typing import Any, Optional, Union
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
+from app.core.config import get_settings, load_business_config
 from app.db.models import Appointment, ContactMirror, Conversation, FollowUp, Quotation
 from app.db.session import get_db, normalize_phone
 from app.graph.workflow import _to_json_safe, get_workflow_mermaid, run_opspilot_turn
@@ -30,6 +30,7 @@ from app.services.dashboard_service import (
     seed_demo_scenarios,
 )
 from app.services.followup_service import FollowUpService, _serialize_followup
+from app.services.pdf_service import generate_quotation_pdf
 
 
 def verify_api_key(
@@ -245,6 +246,34 @@ def tool_generate_quotation(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _to_json_safe(quote)
+
+
+@router.get("/quotations/{quote_id}/pdf")
+def download_quotation_pdf(
+    quote_id: str,
+    db: Session = Depends(get_db),
+) -> Response:
+    """Generate and return a B2B GST PDF quotation for the given quote_id."""
+    quotation = db.get(Quotation, quote_id)
+    if quotation is None:
+        raise HTTPException(status_code=404, detail=f"Quotation {quote_id} not found")
+
+    mirror = db.get(ContactMirror, quotation.phone)
+    contact = (
+        KippsContact.model_validate_json(mirror.data_json)
+        if mirror is not None
+        else None
+    )
+    pdf_bytes = generate_quotation_pdf(
+        quotation_row=quotation,
+        contact=contact,
+        business_config=load_business_config(),
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{quote_id}.pdf"'},
+    )
 
 
 @router.post("/tools/appointment")

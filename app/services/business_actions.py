@@ -149,6 +149,7 @@ class BusinessActionsService:
             "available_stock": available_stock,
             "backorder_qty": backorder_qty,
             "estimated_dispatch_days": estimated_dispatch_days,
+            "pdf_url": f"/api/v1/quotations/{quote_id}/pdf",
         }
 
     def get_available_slots(self) -> list[str]:
