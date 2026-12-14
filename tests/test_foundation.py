@@ -315,7 +315,7 @@ def test_live_kipps_client_credit_cap_voice_flag_and_verify_credentials(
     settings = Settings(
         DATABASE_URL="sqlite:///:memory:",
         KIPPS_MODE="live",
-        KIPPS_API_BASE_URL="https://api.kipps.ai",
+        KIPPS_API_BASE_URL="https://backend.kipps.ai",
         KIPPS_API_KEY="test-kipps-secret-key",
         KIPPS_VOICE_ENABLED=False,
         KIPPS_MAX_DAILY_LIVE_CALLS=cap,
@@ -348,7 +348,7 @@ def test_live_kipps_client_credit_cap_voice_flag_and_verify_credentials(
     with pytest.raises(CreditLimitExceededError):
         client.trigger_voice_call("9876543210", {"topic": "blocked"})
 
-    # verify_credentials must NOT be blocked by daily credit cap and must call /tenant/credential-test/
+    # verify_credentials must NOT be blocked by daily credit cap and must call /tenant/organizations/
     captured_req: dict[str, Any] = {}
 
     def fake_httpx_get(url: str, headers: dict[str, str], timeout: float):
@@ -357,18 +357,33 @@ def test_live_kipps_client_credit_cap_voice_flag_and_verify_credentials(
         captured_req["timeout"] = timeout
         return httpx.Response(
             status_code=200,
-            json={"tenant": "apex", "valid": True},
+            json=[
+                {
+                    "id": "org-uuid-1",
+                    "name": "Apex Studio",
+                    "available_credits": "1000",
+                    "can_use_own_api_key": True,
+                    "whatsapp_integration_allowed": "true",
+                    "plan_name": "Pro",
+                }
+            ],
             request=httpx.Request("GET", url),
         )
 
     monkeypatch.setattr(httpx, "get", fake_httpx_get)
     verify_res = client.verify_credentials()
 
-    assert captured_req["url"] == "https://api.kipps.ai/tenant/credential-test/"
-    assert captured_req["headers"] == {"Authorization": "Api-Key test-kipps-secret-key"}
-    assert verify_res["status"] == "ok"
-    assert verify_res["status_code"] == 200
-    assert verify_res["data"] == {"tenant": "apex", "valid": True}
+    assert captured_req["url"] == "https://backend.kipps.ai/tenant/organizations/"
+    assert captured_req["headers"]["Authorization"] == "Api-Key test-kipps-secret-key"
+    assert verify_res == {
+        "valid": True,
+        "organization_id": "org-uuid-1",
+        "organization_name": "Apex Studio",
+        "available_credits": "1000",
+        "can_use_own_api_key": True,
+        "whatsapp_integration_allowed": "true",
+        "plan_name": "Pro",
+    }
 
 
 # ---------------------------------------------------------------------------

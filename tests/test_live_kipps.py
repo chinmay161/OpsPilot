@@ -61,7 +61,7 @@ def _live_settings(**overrides: Any) -> Settings:
         "DATABASE_URL": "sqlite:///:memory:",
         "KIPPS_MODE": "live",
         "LLM_MODE": "mock",
-        "KIPPS_API_BASE_URL": "https://api.kipps.ai",
+        "KIPPS_API_BASE_URL": "https://backend.kipps.ai",
         "KIPPS_API_KEY": "live-secret-key-123",
         "KIPPS_CRM_SYNC_WEBHOOK_URL": "https://hooks.kipps.ai/crm-sync",
         "KIPPS_FOLLOWUP_WEBHOOK_URL": "https://hooks.kipps.ai/whatsapp",
@@ -81,16 +81,20 @@ def _live_settings(**overrides: Any) -> Settings:
 
 def test_live_kipps_client_headers_and_flat_payloads(db_session) -> None:
     captured: list[dict[str, Any]] = []
+    contact_uuid = "11111111-2222-3333-4444-555555555555"
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"count": 0, "results": []})
         captured.append(
             {
+                "method": request.method,
                 "url": str(request.url),
                 "headers": dict(request.headers),
                 "json": json.loads(request.content.decode("utf-8")),
             }
         )
-        return httpx.Response(200, json={"ok": True, "id": "evt_1"})
+        return httpx.Response(200, json={"ok": True, "id": contact_uuid})
 
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     settings = _live_settings()
@@ -113,7 +117,7 @@ def test_live_kipps_client_headers_and_flat_payloads(db_session) -> None:
     assert contact.phone == "+919876543210"
     assert len(captured) == 0
 
-    # update_stage_and_tags -> 1 consolidated flat webhook POST
+    # update_stage_and_tags -> native REST POST + optional secondary CRM webhook POST
     updated = client.update_stage_and_tags(
         "9876543210",
         LeadStage.QUOTATION_SENT,
@@ -121,8 +125,14 @@ def test_live_kipps_client_headers_and_flat_payloads(db_session) -> None:
         {"quote_id": "QT-101"},
     )
     assert updated.stage == LeadStage.QUOTATION_SENT
-    assert len(captured) == 1
-    crm_req = captured[0]
+    assert updated.contact_id == contact_uuid
+    assert len(captured) == 2
+    rest_req, crm_req = captured[0], captured[1]
+    assert rest_req["method"] == "POST"
+    assert rest_req["url"] == "https://backend.kipps.ai/api/v1/contacts/contacts/"
+    assert rest_req["headers"]["authorization"] == "Api-Key live-secret-key-123"
+    assert rest_req["json"]["phone_number"] == "+919876543210"
+    assert rest_req["json"]["source"] == "WHATSAPP"
     assert crm_req["url"] == "https://hooks.kipps.ai/crm-sync"
     assert crm_req["headers"]["authorization"] == "Api-Key live-secret-key-123"
     assert crm_req["json"]["event_type"] == "stage_update"
@@ -134,9 +144,10 @@ def test_live_kipps_client_headers_and_flat_payloads(db_session) -> None:
     # send_whatsapp_message
     wa_res = client.send_whatsapp_message("9876543210", "Your quote is ready.")
     assert wa_res["status"] == "sent"
-    wa_req = captured[1]
+    wa_req = captured[2]
     assert wa_req["url"] == "https://hooks.kipps.ai/whatsapp"
     assert wa_req["json"]["event_type"] == "whatsapp_message"
+    assert wa_req["json"]["phone_number"] == "+919876543210"
     assert wa_req["json"]["message"] == "Your quote is ready."
     assert wa_req["json"]["contact_name"] == "Rohan"
     assert wa_req["json"]["lead_stage"] == "QUOTATION_SENT"
@@ -146,12 +157,12 @@ def test_live_kipps_client_headers_and_flat_payloads(db_session) -> None:
         "9876543210", {"customer_name": "Rohan", "language": "en"}
     )
     assert voice_res["status"] == "sent"
-    voice_req = captured[2]
+    voice_req = captured[3]
     assert voice_req["url"] == "https://hooks.kipps.ai/voice"
     assert voice_req["json"]["event_type"] == "voice_fallback"
     assert voice_req["json"]["customer_name"] == "Rohan"
 
-    # handoff_to_human -> uses KIPPS_HANDOFF_WEBHOOK_URL when set
+    # handoff_to_human -> PATCHes Kipps Contact + posts to KIPPS_HANDOFF_WEBHOOK_URL when set
     summary = ConversationSummary(
         intent=Intent.BULK_PURCHASE,
         budget_inr=200000,
@@ -165,7 +176,10 @@ def test_live_kipps_client_headers_and_flat_payloads(db_session) -> None:
     )
     handoff_res = client.handoff_to_human("9876543210", summary)
     assert handoff_res["status"] == "sent"
-    ho_req = captured[3]
+    ho_patch_req, ho_req = captured[4], captured[5]
+    assert ho_patch_req["method"] == "PATCH"
+    assert ho_patch_req["url"] == f"https://backend.kipps.ai/api/v1/contacts/contacts/{contact_uuid}/"
+    assert "Needs Human Review" in ho_patch_req["json"]["tags"]
     assert ho_req["url"] == "https://hooks.kipps.ai/handoff"
     assert ho_req["json"]["event_type"] == "human_handoff"
     assert ho_req["json"]["escalated"] is True
@@ -225,15 +239,17 @@ def test_single_sync_credit_optimization_per_langgraph_turn(db_session) -> None:
     posts: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"count": 0, "results": []})
         posts.append(
             {
                 "url": str(request.url),
                 "json": json.loads(request.content.decode("utf-8")),
             }
         )
-        return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(201, json={"id": "22222222-2222-2222-2222-222222222222"})
 
-    settings = _live_settings()
+    settings = _live_settings(KIPPS_CRM_SYNC_WEBHOOK_URL="")
     live_client = LiveKippsClient(
         db_session,
         settings=settings,
@@ -257,11 +273,11 @@ def test_single_sync_credit_optimization_per_langgraph_turn(db_session) -> None:
 
     assert result["duplicate_ignored"] is False
     assert result["business_action_result"]["quote_id"].startswith("QT-")
-    # Exactly 1 remote CRM webhook POST across load_contact + crm_update!
+    # Exactly 1 remote REST CRM write across load_contact + crm_update!
     assert len(posts) == 1
-    assert posts[0]["url"] == "https://hooks.kipps.ai/crm-sync"
-    assert posts[0]["json"]["event_type"] == "stage_update"
-    assert posts[0]["json"]["lead_stage"] == LeadStage.QUOTATION_SENT.value
+    assert posts[0]["url"] == "https://backend.kipps.ai/api/v1/contacts/contacts/"
+    assert posts[0]["json"]["phone_number"] == "+919876500099"
+    assert posts[0]["json"]["custom_fields"]["lead_stage"] == LeadStage.QUOTATION_SENT.value
 
     live_count = db_session.scalar(
         select(func.count(KippsUsageLog.id)).where(KippsUsageLog.mode == "live")
@@ -279,10 +295,12 @@ def test_graceful_degradation_when_kipps_crm_returns_503_twice(db_session) -> No
 
     def handler_503(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
+        if request.method == "GET":
+            return httpx.Response(200, json={"count": 0, "results": []})
         attempts += 1
         return httpx.Response(503, text="Service Unavailable")
 
-    settings = _live_settings()
+    settings = _live_settings(KIPPS_CRM_SYNC_WEBHOOK_URL="")
     live_client = LiveKippsClient(
         db_session,
         settings=settings,
@@ -365,7 +383,16 @@ def test_api_auth_minimal_ops_payload_and_kipps_status(
     def fake_httpx_get(url: str, headers: dict[str, str], timeout: float):
         return httpx.Response(
             status_code=200,
-            json={"tenant": "apex-studio", "valid": True},
+            json=[
+                {
+                    "id": "org-apex-1",
+                    "name": "Apex Furniture Org",
+                    "available_credits": "950",
+                    "can_use_own_api_key": True,
+                    "whatsapp_integration_allowed": "true",
+                    "plan_name": "Pro",
+                }
+            ],
             request=httpx.Request("GET", url),
         )
 
@@ -402,15 +429,22 @@ def test_api_auth_minimal_ops_payload_and_kipps_status(
             assert s_data["daily_live_calls_cap"] == 50
             assert s_data["remaining_live_calls"] == 48
             assert s_data["webhooks_configured"] == {
-                "crm_sync": True,
-                "followup": False,
-                "voice": False,
-                "handoff": False,
+                "contacts_rest_api": True,
+                "followup_campaign": False,
+                "voice_campaign": False,
+                "handoff_campaign": False,
+                "crm_sync_webhook": True,
             }
+            assert s_data["kipps_available_credits"] == "950"
+            assert s_data["organization_name"] == "Apex Furniture Org"
             assert s_data["credentials_check"] == {
-                "status": "ok",
-                "status_code": 200,
-                "data": {"tenant": "apex-studio", "valid": True},
+                "valid": True,
+                "organization_id": "org-apex-1",
+                "organization_name": "Apex Furniture Org",
+                "available_credits": "950",
+                "can_use_own_api_key": True,
+                "whatsapp_integration_allowed": "true",
+                "plan_name": "Pro",
             }
 
             # Valid Authorization: Bearer -> 200 & minimal Kipps API Function payload (no message_id/timestamp)
