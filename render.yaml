@@ -30,7 +30,7 @@ services:
       - key: LLM_TIMEOUT_SECONDS
         value: "15"
       - key: KIPPS_API_BASE_URL
-        value: https://api.kipps.ai
+        value: https://backend.kipps.ai
       - key: DATABASE_URL
         sync: false
       - key: OPSPILOT_API_KEY
@@ -46,6 +46,8 @@ services:
       - key: KIPPS_VOICE_WEBHOOK_URL
         sync: false
       - key: KIPPS_HANDOFF_WEBHOOK_URL
+        sync: false
+      - key: KIPPS_DEFAULT_ASSIGNEE_ID
         sync: false
       - key: GEMINI_API_KEY
         sync: false

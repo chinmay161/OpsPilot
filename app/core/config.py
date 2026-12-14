@@ -24,12 +24,13 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     DATABASE_URL: str = "sqlite:///./opspilot.db"
     KIPPS_MODE: Literal["mock", "live"] = "mock"
-    KIPPS_API_BASE_URL: str = "https://api.kipps.ai"
+    KIPPS_API_BASE_URL: str = "https://backend.kipps.ai"
     KIPPS_API_KEY: str = ""
     KIPPS_CRM_SYNC_WEBHOOK_URL: str = ""
     KIPPS_FOLLOWUP_WEBHOOK_URL: str = ""
     KIPPS_VOICE_WEBHOOK_URL: str = ""
     KIPPS_HANDOFF_WEBHOOK_URL: str = ""
+    KIPPS_DEFAULT_ASSIGNEE_ID: str = ""
     KIPPS_VOICE_ENABLED: bool = False
     KIPPS_MAX_DAILY_LIVE_CALLS: int = 50
     OPSPILOT_API_KEY: str = ""

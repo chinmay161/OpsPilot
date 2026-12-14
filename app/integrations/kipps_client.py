@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from typing import Any, Optional, Protocol, runtime_checkable
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import func, select
@@ -14,7 +15,9 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.db.models import ContactMirror, KippsOutbox, KippsUsageLog
 from app.db.session import normalize_phone
-from app.models.schemas import ConversationSummary, KippsContact, LeadStage
+from app.models.schemas import ConversationSummary, KippsContact, LeadStage, Priority
+
+logger = logging.getLogger(__name__)
 
 
 class CreditLimitExceededError(RuntimeError):
@@ -43,7 +46,9 @@ def get_today_live_call_count(db: Session) -> int:
 class KippsClient(Protocol):
     """Protocol implemented by MockKippsClient and LiveKippsClient."""
 
-    def get_contact_by_phone(self, phone: str) -> Optional[KippsContact]: ...
+    def get_contact_by_phone(
+        self, phone: str, fetch_remote: bool = False
+    ) -> Optional[KippsContact]: ...
 
     def upsert_contact(
         self, contact: KippsContact, sync_remote: bool = True
@@ -219,7 +224,9 @@ class MockKippsClient:
             )
         )
 
-    def get_contact_by_phone(self, phone: str) -> Optional[KippsContact]:
+    def get_contact_by_phone(
+        self, phone: str, fetch_remote: bool = False
+    ) -> Optional[KippsContact]:
         norm_phone = normalize_phone(phone)
         row = self.db.get(ContactMirror, norm_phone)
         self._log_usage("get_contact_by_phone", norm_phone)
@@ -313,8 +320,112 @@ class MockKippsClient:
         }
 
 
+def _is_valid_uuid(value: Optional[str]) -> bool:
+    """Return True if value is a valid UUID string."""
+    if not value:
+        return False
+    try:
+        UUID(str(value).strip())
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _split_name(full_name: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """Split a display name into (first_name, last_name) for Kipps Contact payloads."""
+    cleaned = (full_name or "").strip()
+    if not cleaned:
+        return None, None
+    parts = cleaned.split(None, 1)
+    first_name = parts[0]
+    last_name = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    return first_name, last_name
+
+
+def _extract_tag_names(raw_tags: Any) -> list[str]:
+    """Normalize Kipps Tag objects ({id, name}) or string lists into deduplicated tag names."""
+    if not isinstance(raw_tags, list):
+        return []
+    names: list[str] = []
+    for item in raw_tags:
+        if isinstance(item, dict):
+            val = str(item.get("name") or "").strip()
+        elif isinstance(item, str):
+            val = item.strip()
+        else:
+            val = ""
+        if val:
+            names.append(val)
+    return list(dict.fromkeys(names))
+
+
+def _parse_remote_contact(remote: dict[str, Any], fallback_phone: str) -> KippsContact:
+    """Map a Kipps OpenAPI Contact JSON object into OpsPilot's KippsContact schema."""
+    raw_phone = remote.get("phone_number") or fallback_phone
+    norm_phone = normalize_phone(str(raw_phone))
+
+    first_name = str(remote.get("first_name") or "").strip()
+    last_name = str(remote.get("last_name") or "").strip()
+    full_name = " ".join(p for p in (first_name, last_name) if p) or None
+
+    raw_cf = remote.get("custom_fields")
+    cf = dict(raw_cf) if isinstance(raw_cf, dict) else {}
+
+    stage = LeadStage.NEW_LEAD
+    raw_stage = cf.get("lead_stage")
+    if raw_stage:
+        try:
+            stage = LeadStage(str(raw_stage).strip().upper())
+        except ValueError:
+            stage = LeadStage.NEW_LEAD
+
+    lead_score = 0
+    raw_score = cf.get("lead_score")
+    if raw_score is not None and raw_score != "":
+        try:
+            lead_score = max(0, min(100, int(float(raw_score))))
+        except (ValueError, TypeError):
+            lead_score = 0
+
+    priority = Priority.MEDIUM
+    raw_priority = cf.get("priority")
+    if raw_priority:
+        try:
+            priority = Priority(str(raw_priority).strip().upper())
+        except ValueError:
+            priority = Priority.MEDIUM
+
+    budget_inr: Optional[int] = None
+    raw_budget = cf.get("budget_inr")
+    if raw_budget is not None and raw_budget != "":
+        try:
+            budget_inr = int(float(raw_budget))
+        except (ValueError, TypeError):
+            budget_inr = None
+
+    interested_product = str(cf.get("interested_product") or "").strip() or None
+    city = str(cf.get("city") or "").strip() or None
+    business = str(cf.get("business_name") or cf.get("business") or "").strip() or None
+
+    contact_id = str(remote["id"]).strip() if remote.get("id") else None
+    return KippsContact(
+        contact_id=contact_id,
+        phone=norm_phone,
+        name=full_name,
+        city=city,
+        business=business,
+        budget_inr=budget_inr,
+        interested_product=interested_product,
+        lead_score=lead_score,
+        priority=priority,
+        stage=stage,
+        tags=_extract_tag_names(remote.get("tags")),
+        custom_fields=cf,
+    )
+
+
 class LiveKippsClient:
-    """Production Kipps client backed by Kipps.AI Webhook Triggers and daily credit caps."""
+    """Production Kipps client backed by Kipps v1 REST APIs, Workflow Webhooks, and daily credit caps."""
 
     def __init__(
         self,
@@ -326,6 +437,32 @@ class LiveKippsClient:
         self.settings = settings or get_settings()
         self._owns_http_client = http_client is None
         self.http_client = http_client or httpx.Client(timeout=10.0)
+        self._remote_checked_phones: set[str] = set()
+
+    @property
+    def base_url(self) -> str:
+        return self.settings.KIPPS_API_BASE_URL.rstrip("/")
+
+    @property
+    def api_key(self) -> str:
+        return self.settings.KIPPS_API_KEY
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Api-Key {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def _http_get(
+        self, url: str, params: Optional[dict[str, Any]] = None
+    ) -> httpx.Response:
+        headers = self._auth_headers()
+        kwargs: dict[str, Any] = {"headers": headers, "timeout": 10.0}
+        if params is not None:
+            kwargs["params"] = params
+        if not self._owns_http_client:
+            return self.http_client.get(url, **kwargs)
+        return httpx.get(url, **kwargs)
 
     def _enforce_credit_limit(self) -> None:
         count = get_today_live_call_count(self.db)
@@ -344,6 +481,12 @@ class LiveKippsClient:
             )
         )
         self.db.commit()
+
+    def _get_local_contact(self, norm_phone: str) -> Optional[KippsContact]:
+        row = self.db.get(ContactMirror, norm_phone)
+        if row is None:
+            return None
+        return KippsContact.model_validate_json(row.data_json)
 
     @staticmethod
     def _build_flat_crm_payload(
@@ -366,6 +509,36 @@ class LiveKippsClient:
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
 
+    @staticmethod
+    def _build_campaign_contact_payload(
+        norm_phone: str,
+        contact: Optional[KippsContact],
+        **extra: Any,
+    ) -> dict[str, Any]:
+        name = contact.name if contact else None
+        first_name, last_name = _split_name(name)
+        cf = dict(contact.custom_fields) if contact else {}
+        payload: dict[str, Any] = {
+            "phone": norm_phone,
+            "phone_number": norm_phone,
+            "first_name": first_name,
+            "last_name": last_name,
+            "name": name,
+            "message": extra.get("message"),
+            "template_name": extra.get("template_name"),
+            "requires_template": bool(extra.get("requires_template", False)),
+            "lead_stage": contact.stage.value if contact else LeadStage.NEW_LEAD.value,
+            "lead_score": contact.lead_score if contact else 0,
+            "budget_inr": contact.budget_inr if contact else None,
+            "interested_product": contact.interested_product if contact else None,
+            "owner_brief": extra.get("owner_brief") or cf.get("owner_brief"),
+            "tags": list(contact.tags) if contact else [],
+        }
+        for key, value in extra.items():
+            if value is not None or key not in payload:
+                payload[key] = value
+        return payload
+
     def _post_webhook(
         self,
         url: str,
@@ -382,11 +555,7 @@ class LiveKippsClient:
                 f"Kipps webhook URL not configured for {action}"
             )
 
-        headers = {
-            "Authorization": f"Api-Key {self.settings.KIPPS_API_KEY}",
-            "Content-Type": "application/json",
-        }
-
+        headers = self._auth_headers()
         last_exc: Optional[Exception] = None
         resp: Optional[httpx.Response] = None
 
@@ -433,12 +602,197 @@ class LiveKippsClient:
             "response": body,
         }
 
-    def get_contact_by_phone(self, phone: str) -> Optional[KippsContact]:
+    def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        payload: dict[str, Any],
+    ) -> httpx.Response:
+        headers = self._auth_headers()
+        last_exc: Optional[Exception] = None
+        resp: Optional[httpx.Response] = None
+
+        for attempt in range(2):
+            try:
+                resp = self.http_client.request(
+                    method, url, headers=headers, json=payload
+                )
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    continue
+                raise
+
+            if resp.status_code >= 500 and attempt == 0:
+                continue
+            return resp
+
+        if last_exc is not None:
+            raise last_exc
+        assert resp is not None
+        return resp
+
+    def _find_remote_contact_raw(
+        self, norm_phone: str, page_size: int = 10
+    ) -> Optional[dict[str, Any]]:
+        url = f"{self.base_url}/api/v1/contacts/contacts/"
+        resp = self._http_get(
+            url,
+            params={"search": norm_phone, "page_size": page_size},
+        )
+        self._remote_checked_phones.add(norm_phone)
+        resp.raise_for_status()
+        body: Any = resp.json()
+        if isinstance(body, dict):
+            results = body.get("results") or []
+        elif isinstance(body, list):
+            results = body
+        else:
+            results = []
+
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            raw_item_phone = str(item.get("phone_number") or "").strip()
+            if not raw_item_phone:
+                continue
+            try:
+                if normalize_phone(raw_item_phone) == norm_phone:
+                    return item
+            except ValueError:
+                continue
+        return None
+
+    def get_contact_by_phone(
+        self, phone: str, fetch_remote: bool = False
+    ) -> Optional[KippsContact]:
         norm_phone = normalize_phone(phone)
-        row = self.db.get(ContactMirror, norm_phone)
-        if row is None:
-            return None
-        return KippsContact.model_validate_json(row.data_json)
+        local_contact = self._get_local_contact(norm_phone)
+        if local_contact is not None and not fetch_remote:
+            return local_contact
+
+        try:
+            remote = self._find_remote_contact_raw(norm_phone, page_size=10)
+            if remote is None:
+                return local_contact
+            parsed = _parse_remote_contact(remote, norm_phone)
+            persisted = _merge_and_persist_contact_mirror(self.db, parsed, "kipps")
+            self.db.commit()
+            return persisted
+        except Exception as exc:
+            logger.warning(
+                "Kipps remote contact read failed for %s: %s", norm_phone, exc
+            )
+            return local_contact
+
+    def _build_contact_rest_payload(
+        self, contact: KippsContact, assignee: Optional[str] = None
+    ) -> dict[str, Any]:
+        norm_phone = normalize_phone(contact.phone)
+        first_name, last_name = _split_name(contact.name)
+        dedup_tags = list(
+            dict.fromkeys(
+                t.strip() for t in contact.tags if isinstance(t, str) and t.strip()
+            )
+        )
+        cf: dict[str, Any] = dict(contact.custom_fields or {})
+        language_val = (
+            str(cf.get("language") or cf.get("last_language") or "en").strip().lower()
+            or "en"
+        )
+        cf.update(
+            {
+                "lead_stage": contact.stage.value,
+                "lead_score": contact.lead_score,
+                "priority": contact.priority.value,
+                "budget_inr": contact.budget_inr,
+                "interested_product": contact.interested_product,
+                "city": contact.city,
+                "business_name": contact.business,
+                "language": language_val,
+            }
+        )
+        payload: dict[str, Any] = {
+            "phone_number": norm_phone,
+            "first_name": first_name,
+            "last_name": last_name,
+            "tags": dedup_tags,
+            "source": "WHATSAPP",
+            "custom_fields": cf,
+        }
+        assignee_clean = (assignee or "").strip()
+        if assignee_clean:
+            payload["assignee"] = assignee_clean
+        return payload
+
+    def _sync_contact_rest(
+        self, contact: KippsContact, assignee: Optional[str] = None
+    ) -> KippsContact:
+        norm_phone = normalize_phone(contact.phone)
+        self._enforce_credit_limit()
+
+        remote_uuid: Optional[str] = None
+        if _is_valid_uuid(contact.contact_id):
+            remote_uuid = str(contact.contact_id).strip()
+        else:
+            row = self.db.get(ContactMirror, norm_phone)
+            if row is not None and _is_valid_uuid(row.kipps_contact_id):
+                remote_uuid = str(row.kipps_contact_id).strip()
+
+        if remote_uuid is None and norm_phone not in self._remote_checked_phones:
+            try:
+                found = self._find_remote_contact_raw(norm_phone, page_size=5)
+                if found and _is_valid_uuid(found.get("id")):
+                    remote_uuid = str(found["id"]).strip()
+            except Exception as exc:
+                logger.warning(
+                    "Kipps pre-sync lookup failed for %s: %s", norm_phone, exc
+                )
+
+        payload = self._build_contact_rest_payload(contact, assignee=assignee)
+        contacts_base = f"{self.base_url}/api/v1/contacts/contacts"
+
+        try:
+            if remote_uuid is not None:
+                resp = self._request_with_retry(
+                    "PATCH", f"{contacts_base}/{remote_uuid}/", payload
+                )
+            else:
+                resp = self._request_with_retry("POST", f"{contacts_base}/", payload)
+                if resp.status_code in (400, 409):
+                    try:
+                        found = self._find_remote_contact_raw(norm_phone, page_size=5)
+                    except Exception:
+                        found = None
+                    if found and _is_valid_uuid(found.get("id")):
+                        remote_uuid = str(found["id"]).strip()
+                        resp = self._request_with_retry(
+                            "PATCH", f"{contacts_base}/{remote_uuid}/", payload
+                        )
+        except (httpx.TimeoutException, httpx.ConnectError):
+            self._log_live_usage("contact_sync_rest", norm_phone)
+            raise
+
+        if resp.status_code >= 400:
+            self._log_live_usage("contact_sync_rest", norm_phone)
+            resp.raise_for_status()
+
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+
+        returned_id = (
+            str(body["id"]).strip()
+            if isinstance(body, dict) and body.get("id")
+            else remote_uuid
+        )
+        to_persist = contact.model_copy(
+            update={"contact_id": returned_id or contact.contact_id}
+        )
+        persisted = _merge_and_persist_contact_mirror(self.db, to_persist, "kipps")
+        self._log_live_usage("contact_sync_rest", norm_phone)
+        return persisted
 
     def upsert_contact(
         self, contact: KippsContact, sync_remote: bool = True
@@ -446,8 +800,12 @@ class LiveKippsClient:
         updated = _merge_and_persist_contact_mirror(self.db, contact, "kipps")
         self.db.commit()
 
+        if not sync_remote:
+            return updated
+
+        updated = self._sync_contact_rest(updated)
         crm_url = (self.settings.KIPPS_CRM_SYNC_WEBHOOK_URL or "").strip()
-        if sync_remote and crm_url:
+        if crm_url:
             flat_payload = self._build_flat_crm_payload(
                 updated, event_type="contact_sync"
             )
@@ -467,13 +825,18 @@ class LiveKippsClient:
         )
         self.db.commit()
 
-        flat_payload = self._build_flat_crm_payload(updated, event_type="stage_update")
-        self._post_webhook(
-            self.settings.KIPPS_CRM_SYNC_WEBHOOK_URL,
-            "crm_stage_sync",
-            updated.phone,
-            flat_payload,
-        )
+        updated = self._sync_contact_rest(updated)
+        crm_url = (self.settings.KIPPS_CRM_SYNC_WEBHOOK_URL or "").strip()
+        if crm_url:
+            flat_payload = self._build_flat_crm_payload(
+                updated, event_type="stage_update"
+            )
+            self._post_webhook(
+                crm_url,
+                "crm_stage_sync",
+                updated.phone,
+                flat_payload,
+            )
         return updated
 
     def send_whatsapp_message(
@@ -484,16 +847,16 @@ class LiveKippsClient:
         requires_template: bool = False,
     ) -> dict[str, Any]:
         norm_phone = normalize_phone(phone)
-        contact = self.get_contact_by_phone(norm_phone)
-        payload = {
-            "event_type": "whatsapp_message",
-            "phone": norm_phone,
-            "message": text,
-            "requires_template": bool(requires_template),
-            "template_name": template_name,
-            "contact_name": contact.name if contact else None,
-            "lead_stage": contact.stage.value if contact else LeadStage.NEW_LEAD.value,
-        }
+        contact = self._get_local_contact(norm_phone)
+        payload = self._build_campaign_contact_payload(
+            norm_phone,
+            contact,
+            event_type="whatsapp_message",
+            message=text,
+            requires_template=bool(requires_template),
+            template_name=template_name,
+            contact_name=contact.name if contact else None,
+        )
         return self._post_webhook(
             self.settings.KIPPS_FOLLOWUP_WEBHOOK_URL,
             "whatsapp_send",
@@ -510,11 +873,13 @@ class LiveKippsClient:
             raise RuntimeError(
                 "Voice calls are disabled (KIPPS_VOICE_ENABLED=false)"
             )
-        payload = {
-            "event_type": "voice_fallback",
-            "phone": norm_phone,
+        contact = self._get_local_contact(norm_phone)
+        payload = self._build_campaign_contact_payload(
+            norm_phone,
+            contact,
+            event_type="voice_fallback",
             **(script_context or {}),
-        }
+        )
         return self._post_webhook(
             self.settings.KIPPS_VOICE_WEBHOOK_URL,
             "voice_call",
@@ -526,37 +891,75 @@ class LiveKippsClient:
         self, phone: str, summary: ConversationSummary
     ) -> dict[str, Any]:
         norm_phone = normalize_phone(phone)
+        local = self._get_local_contact(norm_phone)
+        target_stage = local.stage if local is not None else summary.current_stage
+        updated = _update_mirror_stage_and_tags(
+            self.db,
+            norm_phone,
+            target_stage,
+            ["Needs Human Review"],
+            {"owner_brief": summary.owner_brief},
+            "kipps",
+        )
+        self.db.commit()
+
+        assignee = (self.settings.KIPPS_DEFAULT_ASSIGNEE_ID or "").strip() or None
+        synced = self._sync_contact_rest(updated, assignee=assignee)
+
         target_url = (
             (self.settings.KIPPS_HANDOFF_WEBHOOK_URL or "").strip()
             or (self.settings.KIPPS_CRM_SYNC_WEBHOOK_URL or "").strip()
         )
-        payload = {
-            "event_type": "human_handoff",
-            "phone": norm_phone,
-            "escalated": True,
-            "lead_stage": summary.current_stage.value,
-            "lead_score": summary.lead_score,
-            "intent": summary.intent.value,
-            "budget_inr": summary.budget_inr,
-            "next_best_action": summary.next_best_action,
-            "owner_brief": summary.owner_brief,
-            "actions_taken_csv": ", ".join(summary.actions_taken),
-        }
+        if not target_url:
+            return {
+                "status": "sent",
+                "action": "human_handoff",
+                "contact_id": synced.contact_id,
+                "assignee": assignee,
+            }
+
+        payload = self._build_campaign_contact_payload(
+            norm_phone,
+            synced,
+            event_type="human_handoff",
+            escalated=True,
+            lead_stage=summary.current_stage.value,
+            lead_score=summary.lead_score,
+            intent=summary.intent.value,
+            budget_inr=summary.budget_inr,
+            next_best_action=summary.next_best_action,
+            owner_brief=summary.owner_brief,
+            actions_taken_csv=", ".join(summary.actions_taken),
+        )
         return self._post_webhook(target_url, "human_handoff", norm_phone, payload)
 
     def verify_credentials(self) -> dict[str, Any]:
-        url = f"{self.settings.KIPPS_API_BASE_URL.rstrip('/')}/tenant/credential-test/"
-        headers = {"Authorization": f"Api-Key {self.settings.KIPPS_API_KEY}"}
-        resp = httpx.get(url, headers=headers, timeout=10.0)
-        resp.raise_for_status()
+        url = f"{self.base_url}/tenant/organizations/"
         try:
+            resp = self._http_get(url)
+            resp.raise_for_status()
             data: Any = resp.json()
-        except ValueError:
-            data = {"raw": resp.text}
+        except (httpx.HTTPError, ValueError) as exc:
+            return {"valid": False, "error": str(exc)}
+
+        if isinstance(data, list):
+            org = data[0] if data and isinstance(data[0], dict) else {}
+        elif isinstance(data, dict) and isinstance(data.get("results"), list):
+            results = data["results"]
+            org = results[0] if results and isinstance(results[0], dict) else {}
+        elif isinstance(data, dict):
+            org = data
+        else:
+            org = {}
+
         return {
-            "status": "ok",
-            "status_code": resp.status_code,
-            "data": data,
+            "valid": True,
+            "organization_id": org.get("id"),
+            "organization_name": org.get("name"),
+            "available_credits": org.get("available_credits"),
+            "can_use_own_api_key": org.get("can_use_own_api_key"),
+            "whatsapp_integration_allowed": org.get("whatsapp_integration_allowed"),
+            "plan_name": org.get("plan_name"),
         }
 
 
