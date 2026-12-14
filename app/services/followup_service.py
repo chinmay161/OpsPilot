@@ -39,11 +39,21 @@ _VOICE_REENGAGED_ADVANCE_FROM = frozenset(
     }
 )
 
+_VOICE_SUCCESS_OUTCOMES = frozenset(
+    {
+        "completed",
+        "success",
+    }
+)
+
 _VOICE_FAILURE_OUTCOMES = frozenset(
     {
+        "no answer",
         "missed_call",
+        "cut mid ring",
         "call_cut",
         "voicemail",
+        "answered but did not speak",
         "picked_unanswered",
         "failed",
     }
@@ -544,6 +554,15 @@ class FollowUpService:
         if not outcome_norm:
             raise ValueError("Voice outcome must be non-empty")
 
+        if outcome_norm == "started":
+            return {
+                "status": "ignored",
+                "reason": "call_in_progress",
+                "phone": norm_phone,
+                "outcome": outcome_norm,
+                "escalated": False,
+            }
+
         contact = self.kipps_client.get_contact_by_phone(norm_phone)
         if contact is None:
             contact = self.kipps_client.upsert_contact(
@@ -581,7 +600,7 @@ class FollowUpService:
             }
         )
 
-        if outcome_norm == "success":
+        if outcome_norm in _VOICE_SUCCESS_OUTCOMES:
             cancelled = self.cancel_pending_followups(
                 norm_phone, reason="voice_reengaged"
             )

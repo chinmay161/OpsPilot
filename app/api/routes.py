@@ -678,6 +678,27 @@ def demo_fast_forward(
     }
 
 
+def _extract_transcript_text(raw: Any) -> Optional[str]:
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for item in raw:
+            if isinstance(item, dict):
+                role = item.get("role") or item.get("speaker") or ""
+                text = item.get("text") or item.get("content") or item.get("message") or ""
+                if text:
+                    parts.append(f"{role}: {text}".strip(": "))
+            elif isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+        joined = "\n".join(parts).strip()
+        return joined or None
+    if isinstance(raw, dict):
+        dumped = json.dumps(raw, ensure_ascii=False).strip()
+        return dumped or None
+    return None
+
+
 @router.post("/webhooks/kipps/voice-outcome")
 def kipps_voice_outcome_webhook(
     payload: dict[str, Any] = Body(...),
@@ -688,12 +709,17 @@ def kipps_voice_outcome_webhook(
     contact_obj = payload.get("contact") if isinstance(payload.get("contact"), dict) else {}
 
     phone = _first_non_empty(
+        payload.get("end_user_number"),
+        payload.get("to_phone_number"),
         payload.get("phone"),
         payload.get("to"),
         payload.get("contact_phone"),
         payload.get("from"),
         payload.get("customer_phone"),
+        contact_obj.get("phone_number"),
         contact_obj.get("phone"),
+        data.get("end_user_number"),
+        data.get("to_phone_number"),
         data.get("phone"),
         data.get("to"),
         data.get("contact_phone"),
@@ -702,9 +728,11 @@ def kipps_voice_outcome_webhook(
         raise HTTPException(status_code=422, detail="Missing customer phone in voice-outcome payload")
 
     outcome = _first_non_empty(
+        payload.get("call_end_status"),
         payload.get("outcome"),
         payload.get("call_status"),
         payload.get("status"),
+        data.get("call_end_status"),
         data.get("outcome"),
         data.get("call_status"),
         data.get("status"),
@@ -712,17 +740,26 @@ def kipps_voice_outcome_webhook(
     if not outcome:
         raise HTTPException(status_code=422, detail="Missing outcome in voice-outcome payload")
 
-    transcript = _first_non_empty(
+    transcript = None
+    for candidate in (
+        payload.get("call_transcript"),
         payload.get("transcript"),
         payload.get("summary"),
         payload.get("call_summary"),
+        data.get("call_transcript"),
         data.get("transcript"),
         data.get("summary"),
-    )
+    ):
+        transcript = _extract_transcript_text(candidate)
+        if transcript:
+            break
+
     call_id = _first_non_empty(
+        payload.get("room_name"),
         payload.get("call_id"),
         payload.get("id"),
         payload.get("sid"),
+        data.get("room_name"),
         data.get("call_id"),
         data.get("id"),
     )
@@ -753,24 +790,34 @@ def kipps_status(
     cap = settings.KIPPS_MAX_DAILY_LIVE_CALLS
 
     credentials_check: Optional[dict[str, Any]] = None
+    kipps_available_credits: Optional[Any] = None
+    organization_name: Optional[str] = None
     if verify:
         kipps_client = get_kipps_client(db, settings=settings)
         try:
             credentials_check = kipps_client.verify_credentials()
+            if isinstance(credentials_check, dict):
+                kipps_available_credits = credentials_check.get("available_credits")
+                organization_name = credentials_check.get("organization_name")
         except Exception as exc:
-            credentials_check = {"status": "error", "detail": str(exc)}
+            credentials_check = {"valid": False, "error": str(exc)}
 
-    return {
+    response: dict[str, Any] = {
         "kipps_mode": settings.KIPPS_MODE,
         "voice_enabled": settings.KIPPS_VOICE_ENABLED,
         "daily_live_calls_used": used,
         "daily_live_calls_cap": cap,
         "remaining_live_calls": max(0, cap - used),
         "webhooks_configured": {
-            "crm_sync": bool(settings.KIPPS_CRM_SYNC_WEBHOOK_URL.strip()),
-            "followup": bool(settings.KIPPS_FOLLOWUP_WEBHOOK_URL.strip()),
-            "voice": bool(settings.KIPPS_VOICE_WEBHOOK_URL.strip()),
-            "handoff": bool(settings.KIPPS_HANDOFF_WEBHOOK_URL.strip()),
+            "contacts_rest_api": bool(settings.KIPPS_API_KEY.strip()),
+            "followup_campaign": bool(settings.KIPPS_FOLLOWUP_WEBHOOK_URL.strip()),
+            "voice_campaign": bool(settings.KIPPS_VOICE_WEBHOOK_URL.strip()),
+            "handoff_campaign": bool(settings.KIPPS_HANDOFF_WEBHOOK_URL.strip()),
+            "crm_sync_webhook": bool(settings.KIPPS_CRM_SYNC_WEBHOOK_URL.strip()),
         },
         "credentials_check": credentials_check,
     }
+    if verify:
+        response["kipps_available_credits"] = kipps_available_credits
+        response["organization_name"] = organization_name
+    return response
