@@ -23,13 +23,14 @@ This guide walks through deploying OpsPilot to **Render** with **Neon Postgres**
 | `DATABASE_URL` | `postgresql://...` | Neon Postgres connection string |
 | `OPSPILOT_API_KEY` | `<strong-random-secret>` | Protects all `/api/v1/*` routes (`X-OpsPilot-Key` or `Bearer`) |
 | `CORS_ORIGINS` | `*` (or dashboard origin) | Comma-separated allowed CORS origins |
-| `KIPPS_MODE` | `mock` initially, then `live` | Keep `mock` until Kipps webhooks are wired |
-| `KIPPS_API_BASE_URL` | `https://api.kipps.ai` | Kipps API base URL |
+| `KIPPS_MODE` | `mock` initially, then `live` | Keep `mock` until Kipps REST/webhooks are wired |
+| `KIPPS_API_BASE_URL` | `https://backend.kipps.ai` | Verified Kipps.AI OpenAPI v1 base URL |
 | `KIPPS_API_KEY` | `<your-kipps-api-key>` | Used in `Authorization: Api-Key <key>` |
-| `KIPPS_CRM_SYNC_WEBHOOK_URL` | `<kipps-crm-webhook-url>` | Kipps Workflow Webhook Trigger for CRM sync |
-| `KIPPS_FOLLOWUP_WEBHOOK_URL` | `<kipps-wa-webhook-url>` | Kipps Workflow Webhook Trigger for outbound WhatsApp |
-| `KIPPS_VOICE_WEBHOOK_URL` | `<kipps-voice-webhook-url>` | Kipps Workflow Webhook Trigger for Voice fallback |
-| `KIPPS_HANDOFF_WEBHOOK_URL` | `<kipps-handoff-webhook-url>` | Optional; falls back to `KIPPS_CRM_SYNC_WEBHOOK_URL` |
+| `KIPPS_CRM_SYNC_WEBHOOK_URL` | `(optional)` | Optional secondary webhook; native REST `/api/v1/contacts/contacts/` is primary |
+| `KIPPS_FOLLOWUP_WEBHOOK_URL` | `https://backend.kipps.ai/campaign/webhook/<campaign_uuid>/inbound/` | Kipps Workflow Campaign trigger for outbound WhatsApp |
+| `KIPPS_VOICE_WEBHOOK_URL` | `https://backend.kipps.ai/campaign/webhook/<campaign_uuid>/inbound/` | Kipps Workflow Campaign trigger for Voice fallback |
+| `KIPPS_HANDOFF_WEBHOOK_URL` | `https://backend.kipps.ai/campaign/webhook/<campaign_uuid>/inbound/` | Optional; native REST also tags `Needs Human Review` + sets `assignee` |
+| `KIPPS_DEFAULT_ASSIGNEE_ID` | `<member-uuid>` (optional) | Organization member UUID from `/api/v1/contacts/contacts/assignees/` for human escalation |
 | `KIPPS_VOICE_ENABLED` | `false` (set `true` for live voice) | Guardrail preventing accidental voice credit burn |
 | `KIPPS_MAX_DAILY_LIVE_CALLS` | `50` | Hard UTC daily cap enforced in Postgres (`kipps_usage_log`) |
 | `LLM_MODE` | `live` (or `mock` for dry-run) | Uses LiteLLM failover directly with your own keys |
@@ -60,12 +61,18 @@ This guide walks through deploying OpsPilot to **Render** with **Neon Postgres**
 ## 2. Kipps BYOK & 0-Credit Credential Check
 
 1. In the **Kipps.AI Dashboard -> Settings -> LLM / BYOK**, attach your own **Gemini** or **OpenAI** API key so Kipps WhatsApp/Voice turns do not consume Kipps platform LLM credits.
-2. Verify your Kipps API key at **0 credit cost** via OpsPilot's diagnostic endpoint:
+2. Verify your Kipps API key and live organization credit balance at **0 credit cost** via OpsPilot's diagnostic endpoint:
    ```bash
    curl -H "X-OpsPilot-Key: <OPSPILOT_API_KEY>" \
      "https://<your-render-url>/api/v1/kipps/status?verify=true"
    ```
-   This calls Kipps's `/tenant/credential-test/` endpoint (`verify_credentials()`) without logging or consuming daily live credits.
+   This calls Kipps's `GET /tenant/organizations/` endpoint (`verify_credentials()`) without logging or consuming daily live credits, returning `kipps_available_credits` and `organization_name`.
+
+3. Bootstrap Kipps custom fields & tags idempotently (and print connected WhatsApp numbers and campaign UUIDs):
+   ```bash
+   python scripts/bootstrap_kipps_crm.py --dry-run
+   python scripts/bootstrap_kipps_crm.py --apply
+   ```
 
 ---
 
@@ -105,38 +112,45 @@ After `opspilot_process` returns:
 
 ---
 
-## 4. Kipps Workflow Campaigns (Webhook Triggers)
+## 4. Kipps Native Contacts REST Sync & Workflow Campaigns
 
-### A. CRM Sync Webhook (`KIPPS_CRM_SYNC_WEBHOOK_URL`)
-Create a Kipps Workflow with **Trigger: Webhook** (using `Authorization: Api-Key <KIPPS_API_KEY>`) and map the flat JSON fields emitted by OpsPilot to Kipps Contact fields / Custom Fields:
+### A. Native Two-Way Contacts REST API (`/api/v1/contacts/contacts/`)
+In `KIPPS_MODE=live`, `LiveKippsClient` syncs directly with Kipps OpenAPI v1 Contacts REST endpoints using `Authorization: Api-Key <KIPPS_API_KEY>`:
+- **Read (`get_contact_by_phone`)**: Checks local `contacts_mirror` first; if missing (or `fetch_remote=True`), queries `GET https://backend.kipps.ai/api/v1/contacts/contacts/?search=<phone>&page_size=10` and hydrates `id` (UUID), `tags`, and `custom_fields` locally.
+- **Create / Update (`_sync_contact_rest`)**: Sends `ContactCreateUpdateRequest` (`phone_number`, `first_name`, `last_name`, `tags: list[str]`, `source: "WHATSAPP"`, `custom_fields`, optional `assignee`) via `POST /api/v1/contacts/contacts/` or `PATCH /api/v1/contacts/contacts/{uuid}/` (with automatic `?search=` + `PATCH` fallback on duplicate phone `400`/`409`).
 
-| OpsPilot JSON Field | Kipps Target Field | Description |
+| OpsPilot Custom Field | Kipps Type | Description |
 | --- | --- | --- |
-| `phone` | `Contact Phone` | Normalized E.164 key (e.g., `+919876543210`) |
-| `name` | `Contact Name` | Customer full name |
-| `lead_stage` | `Custom Field: lead_stage` | `NEW_LEAD`, `QUALIFIED`, `QUOTATION_SENT`, `NEGOTIATION`, `WON`, `LOST` |
-| `lead_score` | `Custom Field: lead_score` | Integer `0-100` |
-| `budget_inr` | `Custom Field: budget_inr` | Numeric INR budget |
-| `interested_product` | `Custom Field: interested_product` | Matched catalogue item |
-| `tags_csv` | `Custom Field: tags_csv` / Tags | Comma-separated tags (e.g., `Hot Lead, Bulk Order, Lang:EN`) |
-| `owner_brief` | `Custom Field: owner_brief` | English summary for sales/owner (populated on handoff) |
+| `lead_stage` | `single_select` | `NEW_LEAD`, `QUALIFIED`, `QUOTATION_SENT`, `NEGOTIATION`, `WON`, `LOST` |
+| `lead_score` | `number` | Integer `0-100` |
+| `priority` | `single_select` | `LOW`, `MEDIUM`, `HIGH` |
+| `budget_inr` | `number` | Numeric INR budget |
+| `interested_product` | `text` | Matched catalogue item |
+| `city` | `text` | Customer city |
+| `business_name` | `text` | Customer company / studio name |
+| `language` | `single_select` | `en`, `hi`, `mr` |
+| `next_best_action` | `text` | Recommended next step |
+| `owner_brief` | `text` | English summary for sales/owner (populated on handoff) |
 
-> If you configure a dedicated `KIPPS_HANDOFF_WEBHOOK_URL`, OpsPilot posts `event_type="human_handoff"` payloads there; otherwise it falls back to `KIPPS_CRM_SYNC_WEBHOOK_URL`.
+> `KIPPS_CRM_SYNC_WEBHOOK_URL` is optional—when configured, OpsPilot also fires a secondary flat webhook payload after the native REST sync. On human escalation (`handoff_to_human`), OpsPilot updates the contact with tag `Needs Human Review`, `custom_fields["owner_brief"]`, and `assignee=KIPPS_DEFAULT_ASSIGNEE_ID` (if set), plus posts to `KIPPS_HANDOFF_WEBHOOK_URL` if configured.
 
-### B. Outbound WhatsApp Follow-Up Webhook (`KIPPS_FOLLOWUP_WEBHOOK_URL`)
-1. Create a Kipps Workflow with **Trigger: Webhook** -> **Node: Send WhatsApp Message / Template**.
-2. Map:
-   - Recipient: `{{webhook.phone}}`
-   - Message body / template parameter: `{{webhook.message}}`
-   - Contact name: `{{webhook.contact_name}}`
+### B. Outbound WhatsApp Follow-Up Campaign (`KIPPS_FOLLOWUP_WEBHOOK_URL`)
+1. Create a Kipps Workflow Campaign with **Trigger: Webhook** and copy its inbound URL:
+   `https://backend.kipps.ai/campaign/webhook/{campaign_uuid}/inbound/`
+2. OpsPilot sends a Kipps-compatible contact object containing `phone_number` (plus `phone`), `first_name`, `last_name`, `name`, `message`, `template_name`, `requires_template`, `lead_stage`, `lead_score`, `budget_inr`, `interested_product`, `owner_brief`, and `tags`.
+3. Map `{{webhook.phone_number}}` and `{{webhook.message}}` inside your **Send WhatsApp Message / Template** node.
 
 ### C. Outbound Voice Fallback & Post-Call Webhook (`KIPPS_VOICE_WEBHOOK_URL`)
-1. Create a Kipps Workflow with **Trigger: Webhook** -> **Node: Outbound Phone Call (Voice Agent)**.
-2. Map recipient `{{webhook.phone}}` and pass `{{webhook.customer_name}}`, `{{webhook.language}}`, `{{webhook.product}}`, and `{{webhook.quote_id}}` into the Voice Agent variables.
-3. Configure the Kipps Voice Agent **Post-Call Webhook** to call back into OpsPilot:
+1. Create a Kipps Workflow Campaign with **Trigger: Webhook** (`https://backend.kipps.ai/campaign/webhook/{campaign_uuid}/inbound/`) -> **Node: Outbound Phone Call (Voice Agent)**.
+2. Map recipient `{{webhook.phone_number}}` and pass `{{webhook.customer_name}}`, `{{webhook.language}}`, `{{webhook.product}}`, and `{{webhook.quote_id}}` into the Voice Agent variables.
+3. Configure the Kipps Voice Agent **Post-Call Webhook** to call back into OpsPilot using the verified `PhoneCall` contract:
    - **URL:** `POST https://<your-render-url>/api/v1/webhooks/kipps/voice-outcome`
    - **Header:** `X-OpsPilot-Key: <OPSPILOT_API_KEY>`
-   - **Payload:** `phone`, `outcome` (`success`, `missed_call`, `call_cut`, `voicemail`, `picked_unanswered`, `failed`), `transcript`, `call_id`.
+   - **Kipps `PhoneCall` Payload Fields:**
+     - Phone: `end_user_number` or `to_phone_number` (fallback `phone`, `to`, `contact_phone`)
+     - Status (`call_end_status`): `"completed"` (re-engaged -> `NEGOTIATION`), `"no answer"` / `"cut mid ring"` / `"voicemail"` / `"answered but did not speak"` / `"failed"` (unanswered -> `Voice Unanswered` + owner escalation), or `"started"` (acknowledged safely with `status="ignored"`)
+     - Transcript: `call_transcript` (fallback `transcript`, `summary`)
+     - Call ID: `room_name` (fallback `call_id`, `id`)
 
 ---
 
