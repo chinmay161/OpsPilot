@@ -14,6 +14,7 @@ if _REPO_ROOT not in sys.path:
 import pytest
 
 from app.core.config import Settings
+from app.graph.workflow import build_opspilot_graph
 from app.models.schemas import Intent, Priority, QualificationResult
 from app.services.llm_client import LLMClient
 
@@ -117,3 +118,41 @@ def test_complete_json_live_mode_handles_messy_fenced_json_on_attempt_1(
     assert qual.extracted_entities == {}
     assert qual.needs_escalation is False
     assert qual.escalation_reason is None
+
+
+def test_compose_reply_normalizes_markdown_bold_to_whatsapp_bold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        DATABASE_URL="sqlite:///:memory:",
+        LLM_MODE="mock",
+    )
+    client = LLMClient(settings=settings)
+    monkeypatch.setattr(
+        client,
+        "complete_text",
+        lambda system_prompt, user_prompt: (
+            "Hello **Aarav**!\n"
+            "Your quote for **ErgoChair Pro** is **₹2,50,000**.\n"
+            "Status: *confirmed*."
+        ),
+    )
+
+    compiled = build_opspilot_graph(db=None, llm_client=client, settings=settings)
+    result = compiled.nodes["compose_reply"].invoke(
+        {
+            "event": {"text": "Send quote for 25 ErgoChair Pro"},
+            "qualification": {"language": "en", "intent": Intent.BULK_PURCHASE.value},
+            "contact": {"name": "Aarav"},
+            "business_action_result": {"quote_id": "QT-001", "total_inr": 250000},
+            "history": [],
+            "trace": [],
+        }
+    )
+
+    reply = result["reply_text"]
+    assert "**" not in reply
+    assert "*Aarav*" in reply
+    assert "*ErgoChair Pro*" in reply
+    assert "*₹2,50,000*" in reply
+    assert "*confirmed*" in reply

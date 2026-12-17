@@ -1170,6 +1170,8 @@ def build_opspilot_graph(
         )
 
         reply_text = llm.complete_text(system_prompt, user_prompt).strip()
+        # Normalize Markdown **bold** to WhatsApp single-asterisk *bold*
+        reply_text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", reply_text)
         trace = _append_trace(
             state,
             "compose_reply",
