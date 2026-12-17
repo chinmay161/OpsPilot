@@ -1,0 +1,6723 @@
+openapi: 3.0.3
+info:
+  title: Kipps AI API
+  version: 1.0.0 (v1)
+  description: Complete AI Chatbot Platform Documentation
+paths:
+  /api/auth/google/:
+    post:
+      operationId: api_auth_google_create
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GoogleSignInRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/GoogleSignInRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/GoogleSignInRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GoogleSignIn'
+          description: ''
+  /api/login/:
+    post:
+      operationId: api_login_create
+      description: |-
+        Takes a set of user credentials and returns an access and refresh JSON web
+        token pair to prove the authentication of those credentials.
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenObtainPairRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/TokenObtainPairRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/TokenObtainPairRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenObtainPair'
+          description: ''
+  /api/v1/contacts/contacts/:
+    get:
+      operationId: api_v1_contacts_contacts_list
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      parameters:
+      - name: page
+        required: false
+        in: query
+        description: A page number within the paginated result set.
+        schema:
+          type: integer
+      - name: page_size
+        required: false
+        in: query
+        description: Number of results to return per page.
+        schema:
+          type: integer
+      - name: search
+        required: false
+        in: query
+        description: A search term.
+        schema:
+          type: string
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedContactList'
+          description: ''
+    post:
+      operationId: api_v1_contacts_contacts_create
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactCreateUpdateRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ContactCreateUpdateRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ContactCreateUpdateRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactCreateUpdate'
+          description: ''
+  /api/v1/contacts/contacts/{id}/:
+    get:
+      operationId: api_v1_contacts_contacts_retrieve
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this contact.
+        required: true
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Contact'
+          description: ''
+    put:
+      operationId: api_v1_contacts_contacts_update
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this contact.
+        required: true
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactCreateUpdateRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ContactCreateUpdateRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ContactCreateUpdateRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactCreateUpdate'
+          description: ''
+    patch:
+      operationId: api_v1_contacts_contacts_partial_update
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this contact.
+        required: true
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedContactCreateUpdateRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedContactCreateUpdateRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedContactCreateUpdateRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactCreateUpdate'
+          description: ''
+  /api/v1/contacts/contacts/{id}/contact-filters/:
+    get:
+      operationId: api_v1_contacts_contacts_contact_filters_retrieve
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: Campaign UUID.
+        required: true
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactFilter'
+          description: ''
+  /api/v1/contacts/contacts/{id}/exclude-values/:
+    get:
+      operationId: api_v1_contacts_contacts_exclude_values_retrieve
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: Campaign UUID.
+        required: true
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CampaignExcludeValuesResponse'
+          description: ''
+  /api/v1/contacts/contacts/{id}/save-contact-filters/:
+    post:
+      operationId: api_v1_contacts_contacts_save_contact_filters_create
+      description: Save contact filter parameters to a campaign as its audience. Replaces
+        any previous audience filters.
+      summary: Add or update campaign audience
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: Campaign UUID.
+        required: true
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactFilterRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ContactFilterRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ContactFilterRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SaveContactFiltersResponse'
+          description: ''
+  /api/v1/contacts/contacts/assignees/:
+    get:
+      operationId: api_v1_contacts_contacts_assignees_list
+      description: Organization members who can be assigned a contact.
+      parameters:
+      - name: page
+        required: false
+        in: query
+        description: A page number within the paginated result set.
+        schema:
+          type: integer
+      - name: page_size
+        required: false
+        in: query
+        description: Number of results to return per page.
+        schema:
+          type: integer
+      - name: search
+        required: false
+        in: query
+        description: A search term.
+        schema:
+          type: string
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedContactAssigneeList'
+          description: ''
+  /api/v1/contacts/contacts/bulk_upload/:
+    post:
+      operationId: api_v1_contacts_contacts_bulk_upload_create
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkContactUploadRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/BulkContactUploadRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/BulkContactUploadRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkContactUploadResponse'
+          description: ''
+  /api/v1/contacts/contacts/bulk_upload_text/:
+    post:
+      operationId: api_v1_contacts_contacts_bulk_upload_text_create
+      description: Bulk upload for clients that send the CSV as text instead of a
+        file.
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkContactTextRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/BulkContactTextRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/BulkContactTextRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkContactTextResponse'
+          description: ''
+  /api/v1/contacts/contacts/export_csv/:
+    get:
+      operationId: api_v1_contacts_contacts_export_csv_retrieve
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            text/csv:
+              schema:
+                type: string
+                format: binary
+          description: ''
+  /api/v1/contacts/contacts/filter/:
+    post:
+      operationId: api_v1_contacts_contacts_filter_create
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      parameters:
+      - in: query
+        name: page
+        schema:
+          type: integer
+        description: Page number, starting at 1.
+        required: true
+      - in: query
+        name: page_size
+        schema:
+          type: integer
+        description: Contacts per page, up to 1000.
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactFilterRequestRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ContactFilterRequestRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ContactFilterRequestRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Contact'
+          description: ''
+  /api/v1/contacts/contacts/from-call/:
+    post:
+      operationId: api_v1_contacts_contacts_from_call_create
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactFromCallRequestRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ContactFromCallRequestRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ContactFromCallRequestRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactFromCallResponse'
+          description: ''
+  /api/v1/contacts/custom-fields/:
+    get:
+      operationId: api_v1_contacts_custom_fields_list
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CustomField'
+          description: ''
+    post:
+      operationId: api_v1_contacts_custom_fields_create
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomFieldRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/CustomFieldRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/CustomFieldRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomField'
+          description: ''
+  /api/v1/contacts/custom-fields/{id}/:
+    get:
+      operationId: api_v1_contacts_custom_fields_retrieve
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this custom field.
+        required: true
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomField'
+          description: ''
+    put:
+      operationId: api_v1_contacts_custom_fields_update
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this custom field.
+        required: true
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomFieldRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/CustomFieldRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/CustomFieldRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomField'
+          description: ''
+    patch:
+      operationId: api_v1_contacts_custom_fields_partial_update
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this custom field.
+        required: true
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedCustomFieldRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedCustomFieldRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedCustomFieldRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomField'
+          description: ''
+  /api/v1/contacts/fields-names/:
+    get:
+      operationId: api_v1_contacts_fields_names_retrieve
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+          description: ''
+  /api/v1/contacts/filter/:
+    post:
+      operationId: api_v1_contacts_filter_create
+      description: |-
+        Contacts (people) of the current organization, with their phone number,
+        email, tags and custom field values. Contacts are used by campaigns,
+        WhatsApp chats and voice calls.
+
+        The contact list is returned one page at a time. To find contacts by name,
+        phone number, email or tag name, send the query parameter search. To find them
+        by source, assignee, a custom field or creation date, use contact_filter, and
+        never page through every contact to filter them yourself. Use page and
+        page_size (up to 1000) to move through pages.
+
+        WARNING: deleting a contact is permanent and cannot be undone. Before
+        deleting, show the user which contact will be removed and get their
+        confirmation. Never delete several contacts without explicit approval.
+      parameters:
+      - in: query
+        name: page
+        schema:
+          type: integer
+        description: Page number, starting at 1.
+        required: true
+      - in: query
+        name: page_size
+        schema:
+          type: integer
+        description: Contacts per page, up to 1000.
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactFilterRequestRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ContactFilterRequestRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ContactFilterRequestRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Contact'
+          description: ''
+  /api/v1/contacts/tags/:
+    get:
+      operationId: api_v1_contacts_tags_list
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Tag'
+          description: ''
+    post:
+      operationId: api_v1_contacts_tags_create
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TagRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/TagRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/TagRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tag'
+          description: ''
+  /api/v1/contacts/tags/{id}/:
+    get:
+      operationId: api_v1_contacts_tags_retrieve
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this tag.
+        required: true
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tag'
+          description: ''
+    put:
+      operationId: api_v1_contacts_tags_update
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this tag.
+        required: true
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TagRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/TagRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/TagRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tag'
+          description: ''
+    patch:
+      operationId: api_v1_contacts_tags_partial_update
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this tag.
+        required: true
+      tags:
+      - api
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedTagRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedTagRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedTagRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tag'
+          description: ''
+  /api/v1/contacts/view-details/{phone_number}/:
+    get:
+      operationId: api_v1_contacts_view_details_retrieve
+      parameters:
+      - in: path
+        name: phone_number
+        schema:
+          type: string
+        required: true
+      tags:
+      - api
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactMetaResponse'
+          description: ''
+  /campaign/campaigns/:
+    get:
+      operationId: campaign_campaigns_list
+      parameters:
+      - in: query
+        name: search
+        schema:
+          type: string
+        description: Part of the campaign name.
+      - in: query
+        name: source
+        schema:
+          type: string
+        description: Audience source, e.g. CONTACT, GOOGLE_SHEET, WORKFLOW_WEBHOOK.
+      - in: query
+        name: status
+        schema:
+          type: string
+        description: 'One of: not started, scheduled, ongoing, paused, stopped, completed.'
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Campaign'
+          description: ''
+    post:
+      operationId: campaign_campaigns_create
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CampaignRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/CampaignRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/CampaignRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Campaign'
+          description: ''
+  /campaign/campaigns/{uuid}/:
+    get:
+      operationId: campaign_campaigns_retrieve
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Campaign'
+          description: ''
+    put:
+      operationId: campaign_campaigns_update
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      - in: query
+        name: validate
+        schema:
+          type: boolean
+        description: Validate workflow_data before saving.
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CampaignRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/CampaignRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/CampaignRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Campaign'
+          description: ''
+    patch:
+      operationId: campaign_campaigns_partial_update
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      - in: query
+        name: validate
+        schema:
+          type: boolean
+        description: Validate workflow_data before saving.
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedCampaignRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedCampaignRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedCampaignRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Campaign'
+          description: ''
+  /campaign/campaigns/{uuid}/duplicate/:
+    post:
+      operationId: campaign_campaigns_duplicate_create
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DuplicateCampaignRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/DuplicateCampaignRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/DuplicateCampaignRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Campaign'
+          description: ''
+  /campaign/campaigns/{uuid}/inbound-calls/:
+    get:
+      operationId: campaign_campaigns_inbound_calls_list
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PhoneCall'
+          description: ''
+  /campaign/campaigns/{uuid}/resume/:
+    post:
+      operationId: campaign_campaigns_resume_create
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumeCampaignResponse'
+          description: ''
+  /campaign/campaigns/{uuid}/start/:
+    post:
+      operationId: campaign_campaigns_start_create
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StartCampaignResponse'
+          description: ''
+  /campaign/campaigns/{uuid}/stop/:
+    post:
+      operationId: campaign_campaigns_stop_create
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StopCampaignResponse'
+          description: ''
+  /campaign/campaigns/{uuid}/workflow/check/:
+    post:
+      operationId: campaign_campaigns_workflow_check_create
+      description: Lists a workflow's issues without saving; checks the posted workflow,
+        or the saved one.
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CampaignWorkflowCheckRequestRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/CampaignWorkflowCheckRequestRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/CampaignWorkflowCheckRequestRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CampaignWorkflowCheckResponse'
+          description: ''
+  /campaign/lead-qualification-templates/:
+    get:
+      operationId: campaign_lead_qualification_templates_list
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LeadQualificationTemplate'
+          description: ''
+    post:
+      operationId: campaign_lead_qualification_templates_create
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeadQualificationTemplateRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/LeadQualificationTemplateRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/LeadQualificationTemplateRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeadQualificationTemplate'
+          description: ''
+  /campaign/leads/:
+    get:
+      operationId: campaign_leads_list
+      parameters:
+      - in: query
+        name: campaign
+        schema:
+          type: string
+        description: Campaign uuid.
+        required: true
+      - in: query
+        name: lead_status
+        schema:
+          type: string
+        description: Comma-separated lead statuses to keep.
+      - name: page
+        required: false
+        in: query
+        description: A page number within the paginated result set.
+        schema:
+          type: integer
+      - name: page_size
+        required: false
+        in: query
+        description: Number of results to return per page.
+        schema:
+          type: integer
+      - in: query
+        name: search
+        schema:
+          type: string
+        description: Part of the lead name or phone number.
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedLeadList'
+          description: ''
+    post:
+      operationId: campaign_leads_create
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeadRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/LeadRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/LeadRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Lead'
+          description: ''
+  /campaign/leads/{uuid}/:
+    get:
+      operationId: campaign_leads_retrieve
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Lead'
+          description: ''
+    put:
+      operationId: campaign_leads_update
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeadRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/LeadRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/LeadRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Lead'
+          description: ''
+    patch:
+      operationId: campaign_leads_partial_update
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedLeadRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedLeadRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedLeadRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Lead'
+          description: ''
+  /campaign/leads/{uuid}/workflow-status/:
+    get:
+      operationId: campaign_leads_workflow_status_retrieve
+      description: Per-lead workflow-builder execution status and node history.
+      parameters:
+      - in: path
+        name: uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeadWorkflowStatusResponse'
+          description: ''
+  /campaign/send-birthday-api/:
+    post:
+      operationId: campaign_send_birthday_api_create
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendBirthdayWhatsappRequestRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SendBirthdayWhatsappRequestRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SendBirthdayWhatsappRequestRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SendBirthdayWhatsappResponse'
+          description: ''
+  /campaign/webhook/{campaign_uuid}/{node_id}/inbound/:
+    post:
+      operationId: campaign_webhook_inbound_create_2
+      description: |-
+        Inbound endpoint for the workflow builder's API/Webhook trigger node — an external
+        system (CRM, website form, ad platform) POSTs a lead here, and it starts one Temporal
+        workflow execution for that lead, entering the campaign's workflow graph.
+
+        The body is one contact object, or up to MAX_CONTACTS_PER_REQUEST contacts as a JSON
+        array (or {"contacts": [...]}); each contact starts its own workflow execution.
+      parameters:
+      - in: path
+        name: campaign_uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      - in: path
+        name: node_id
+        schema:
+          type: string
+        required: true
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: {}
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: {}
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: {}
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {}
+          description: ''
+  /campaign/webhook/{campaign_uuid}/inbound/:
+    post:
+      operationId: campaign_webhook_inbound_create
+      description: |-
+        Inbound endpoint for the workflow builder's API/Webhook trigger node — an external
+        system (CRM, website form, ad platform) POSTs a lead here, and it starts one Temporal
+        workflow execution for that lead, entering the campaign's workflow graph.
+
+        The body is one contact object, or up to MAX_CONTACTS_PER_REQUEST contacts as a JSON
+        array (or {"contacts": [...]}); each contact starts its own workflow execution.
+      parameters:
+      - in: path
+        name: campaign_uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: {}
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: {}
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: {}
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {}
+          description: ''
+  /campaign/whatsapp-status/{campaign_uuid}/:
+    get:
+      operationId: campaign_whatsapp_status_list
+      parameters:
+      - in: path
+        name: campaign_uuid
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LeadStatus'
+          description: ''
+  /campaign/workflow-templates/:
+    get:
+      operationId: campaign_workflow_templates_list
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WorkflowTemplate'
+          description: ''
+  /campaign/workflow-templates/{id}/:
+    get:
+      operationId: campaign_workflow_templates_retrieve
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        description: A unique integer value identifying this workflow template.
+        required: true
+      tags:
+      - campaign
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowTemplate'
+          description: ''
+  /campaign/workflow/generate-qualification-prompt/:
+    post:
+      operationId: campaign_workflow_generate_qualification_prompt_create
+      description: Design-time helper for the Lead Qualification node's 'Auto-generate'
+        button.
+      tags:
+      - campaign
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenerateQualificationPromptRequestRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/GenerateQualificationPromptRequestRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/GenerateQualificationPromptRequestRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateQualificationPromptResponse'
+          description: ''
+  /integrations/whatsapp-conversation-by-number/:
+    get:
+      operationId: integrations_whatsapp_conversation_by_number_retrieve
+      parameters:
+      - in: query
+        name: agent
+        schema:
+          type: string
+        description: WhatsApp agent UUID, or 'all'.
+      - in: query
+        name: campaign
+        schema:
+          type: string
+        description: Campaign UUID, or 'all'.
+      - in: query
+        name: has_user_replied
+        schema:
+          type: boolean
+        description: Only include conversations with user replies.
+      - in: query
+        name: page
+        schema:
+          type: integer
+        description: Page number.
+      - in: query
+        name: page_size
+        schema:
+          type: integer
+        description: Page size (max 100).
+      - in: query
+        name: search
+        schema:
+          type: string
+        description: Filter by phone number or profile name.
+      tags:
+      - integrations
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {}
+          description: ''
+  /integrations/whatsapp-user/:
+    get:
+      operationId: integrations_whatsapp_user_list
+      tags:
+      - integrations
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Whatsapp'
+          description: ''
+  /kipps/chatbot/:
+    get:
+      operationId: kipps_chatbot_list
+      tags:
+      - kipps
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ChatbotList'
+          description: ''
+    post:
+      operationId: kipps_chatbot_create
+      tags:
+      - kipps
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatbotRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ChatbotRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ChatbotRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chatbot'
+          description: ''
+  /kipps/chatbot/{chatbot_id}/leads/export_csv/:
+    get:
+      operationId: kipps_chatbot_leads_export_csv_retrieve
+      parameters:
+      - in: path
+        name: chatbot_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - kipps
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            text/csv:
+              schema:
+                type: string
+                format: binary
+          description: ''
+  /kipps/chatbot/{chatbot_id}/session/:
+    get:
+      operationId: kipps_chatbot_session_retrieve
+      description: |-
+        Agent Initialization Handler.
+        Provides the bot's 'Brain' (instructions, pinecone, llm config).
+      parameters:
+      - in: path
+        name: chatbot_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - kipps
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {}
+          description: ''
+    post:
+      operationId: kipps_chatbot_session_create
+      description: Handles both Handshake and Post-Session Persistence.
+      parameters:
+      - in: path
+        name: chatbot_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - kipps
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: {}
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: {}
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: {}
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {}
+          description: ''
+  /kipps/chatbot/{chatbot_id}/versions/{version_id}/:
+    get:
+      operationId: kipps_chatbot_versions_retrieve
+      parameters:
+      - in: path
+        name: chatbot_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      - in: path
+        name: version_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - kipps
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatbotVersion'
+          description: ''
+  /kipps/chatbot/{id}/:
+    get:
+      operationId: kipps_chatbot_retrieve
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - kipps
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chatbot'
+          description: ''
+    put:
+      operationId: kipps_chatbot_update
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - kipps
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatbotRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ChatbotRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ChatbotRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chatbot'
+          description: ''
+    patch:
+      operationId: kipps_chatbot_partial_update
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - kipps
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedChatbotRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedChatbotRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedChatbotRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chatbot'
+          description: ''
+  /kipps/chatbot/{id}/duplicate/:
+    post:
+      operationId: kipps_chatbot_duplicate_create
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - kipps
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatbotInstantiate'
+          description: ''
+  /speech/voicebot/:
+    get:
+      operationId: speech_voicebot_list
+      tags:
+      - speech
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/VoicebotList'
+          description: ''
+    post:
+      operationId: speech_voicebot_create
+      tags:
+      - speech
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoicebotRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/VoicebotRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/VoicebotRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Voicebot'
+          description: ''
+  /speech/voicebot-functions/{id}/:
+    get:
+      operationId: speech_voicebot_functions_retrieve
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - speech
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicebotFunctions'
+          description: ''
+  /speech/voicebot-templates/:
+    get:
+      operationId: speech_voicebot_templates_list
+      tags:
+      - speech
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/VoicebotTemplate'
+          description: ''
+  /speech/voicebot-templates/{id}/:
+    get:
+      operationId: speech_voicebot_templates_retrieve
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this voicebot template.
+        required: true
+      tags:
+      - speech
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicebotTemplate'
+          description: ''
+  /speech/voicebot-templates/{id}/instantiate/:
+    post:
+      operationId: speech_voicebot_templates_instantiate_create
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - speech
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicebotInstantiate'
+          description: ''
+  /speech/voicebot/{id}/:
+    get:
+      operationId: speech_voicebot_retrieve
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - speech
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicebotSerializerNoneLoggedinUser'
+          description: ''
+    put:
+      operationId: speech_voicebot_update
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - speech
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoicebotSerializerNoneLoggedinUserRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/VoicebotSerializerNoneLoggedinUserRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/VoicebotSerializerNoneLoggedinUserRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicebotSerializerNoneLoggedinUser'
+          description: ''
+    patch:
+      operationId: speech_voicebot_partial_update
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - speech
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedVoicebotSerializerNoneLoggedinUserRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedVoicebotSerializerNoneLoggedinUserRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedVoicebotSerializerNoneLoggedinUserRequest'
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicebotSerializerNoneLoggedinUser'
+          description: ''
+  /speech/voicebot/{id}/duplicate/:
+    post:
+      operationId: speech_voicebot_duplicate_create
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - speech
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicebotInstantiate'
+          description: ''
+  /speech/voicebot/{voicebot_id}/speech-config/:
+    get:
+      operationId: speech_voicebot_speech_config_retrieve
+      parameters:
+      - in: path
+        name: voicebot_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - speech
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpeechConfiguration'
+          description: ''
+    post:
+      operationId: speech_voicebot_speech_config_create
+      parameters:
+      - in: path
+        name: voicebot_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - speech
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpeechConfigurationRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SpeechConfigurationRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SpeechConfigurationRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpeechConfiguration'
+          description: ''
+    put:
+      operationId: speech_voicebot_speech_config_update
+      parameters:
+      - in: path
+        name: voicebot_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - speech
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpeechConfigurationRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SpeechConfigurationRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SpeechConfigurationRequest'
+        required: true
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpeechConfiguration'
+          description: ''
+  /speech/voicebot/{voicebot_id}/versions/{version_id}/:
+    get:
+      operationId: speech_voicebot_versions_retrieve
+      parameters:
+      - in: path
+        name: version_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      - in: path
+        name: voicebot_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - speech
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoicebotVersion'
+          description: ''
+  /tenant/organizations/:
+    get:
+      operationId: tenant_organizations_list
+      description: List user's organizations or create new organization
+      tags:
+      - tenant
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Organization'
+          description: ''
+  /tenant/user-profile/:
+    get:
+      operationId: tenant_user_profile_retrieve
+      parameters:
+      - in: header
+        name: X-Organization-ID
+        schema:
+          type: string
+          format: uuid
+        description: Organization UUID
+        required: true
+      tags:
+      - tenant
+      security:
+      - ApiKey: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+          description: ''
+components:
+  schemas:
+    BulkContactTextRequest:
+      type: object
+      properties:
+        csv_text:
+          type: string
+          minLength: 1
+          description: 'CSV text. The first line is the header: phone_number (required),
+            first_name, last_name, email, tags; any other column becomes a custom
+            field.'
+          maxLength: 100000
+      required:
+      - csv_text
+    BulkContactTextResponse:
+      type: object
+      properties:
+        total_rows:
+          type: integer
+        created:
+          type: integer
+        updated:
+          type: integer
+        failed:
+          type: integer
+        errors:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+      required:
+      - created
+      - errors
+      - failed
+      - total_rows
+      - updated
+    BulkContactUploadRequest:
+      type: object
+      properties:
+        csv_file:
+          type: string
+          format: binary
+          description: CSV file containing contact data
+        column_mapping:
+          nullable: true
+      required:
+      - csv_file
+    BulkContactUploadResponse:
+      type: object
+      properties:
+        total_rows:
+          type: integer
+        created:
+          type: integer
+        updated:
+          type: integer
+        failed:
+          type: integer
+        errors:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+      required:
+      - created
+      - errors
+      - failed
+      - total_rows
+      - updated
+    Campaign:
+      type: object
+      description: Allow callers to restrict serializer output via a `fields` kwarg.
+      properties:
+        uuid:
+          type: string
+          format: uuid
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        meta_leadgen_ad:
+          allOf:
+          - $ref: '#/components/schemas/MetaLeadgenAd'
+          nullable: true
+          readOnly: true
+        lead_generation_source:
+          readOnly: true
+        setup_done:
+          type: boolean
+          readOnly: true
+        zoho_webhook_url:
+          type: string
+          nullable: true
+          readOnly: true
+        webhook_secret:
+          type: string
+          readOnly: true
+        google_sheet:
+          allOf:
+          - $ref: '#/components/schemas/GoogleSheetCampaign'
+          nullable: true
+          readOnly: true
+        timezone:
+          type: string
+          nullable: true
+        campaign_goal:
+          type: string
+        voicebot:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        whatsapp_agent:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        leads_count:
+          type: integer
+          readOnly: true
+        is_retry:
+          type: boolean
+        retry_time:
+          type: string
+          format: time
+          nullable: true
+        max_retry_days:
+          type: integer
+          maximum: 365
+          minimum: 1
+          nullable: true
+        whatsapp_number:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        phone_integration:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        is_deleted:
+          type: boolean
+          title: Deleted
+        campaign_status:
+          enum:
+          - Not Started
+          - active
+          - Paused
+          - stopped
+          - completed
+          type: string
+          description: |-
+            * `Not Started` - Not Started
+            * `active` - Active
+            * `Paused` - Paused
+            * `stopped` - Stopped
+            * `completed` - Completed
+          x-spec-enum-id: eb67a817398b5e76
+        paused_reason:
+          enum:
+          - manual
+          - hours
+          - credits
+          - meta
+          - ''
+          - null
+          type: string
+          x-spec-enum-id: 8d2f2fea8525c939
+          nullable: true
+          description: |-
+            Why campaign_status is 'Paused' — 'hours' means the system paused it automatically when the allowed calling/messaging window closed, so it is eligible for auto-resume tomorrow; 'credits' means the organization ran out of credits mid-send; 'meta' means Meta reported errors that put the sending account at risk; 'manual' means a user paused it. Only 'hours' campaigns are auto-resumed — the rest must be resumed by a user.
+
+            * `manual` - Manual
+            * `hours` - Outside Allowed Hours
+            * `credits` - Out Of Credits
+            * `meta` - Meta Account Warning
+        template:
+          type: string
+          nullable: true
+          maxLength: 200
+        parameters:
+          nullable: true
+        template_components:
+          nullable: true
+        followup_enabled:
+          type: boolean
+          description: Send follow-up WhatsApp template if user doesn't reply within
+            configured time after seen/read.
+        followup_delay_hours:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          nullable: true
+          description: Delay in hours after seen/read status to send follow-up if
+            no reply.
+        followup_template:
+          type: string
+          nullable: true
+          maxLength: 200
+        followup_parameters:
+          nullable: true
+        followup_template_components:
+          nullable: true
+        name:
+          type: string
+          pattern: ^[a-zA-Z0-9_-]*$
+          maxLength: 100
+        audience_source:
+          enum:
+          - CSV
+          - ZOHO
+          - META_LEADGEN_AD
+          - GOOGLE_AD
+          - LINKEDIN_AD
+          - GOOGLE_SHEET
+          - CONTACT
+          - WORKFLOW_WEBHOOK
+          - INBOUND_CALL
+          - WHATSAPP_CONVERSATION_END
+          - ''
+          - null
+          type: string
+          description: |-
+            * `CSV` - CSV
+            * `ZOHO` - ZOHO
+            * `META_LEADGEN_AD` - META_LEADGEN_AD
+            * `GOOGLE_AD` - GOOGLE_AD
+            * `LINKEDIN_AD` - LINKEDIN_AD
+            * `GOOGLE_SHEET` - Google Sheets
+            * `CONTACT` - Contact
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `INBOUND_CALL` - Inbound Call
+            * `WHATSAPP_CONVERSATION_END` - WhatsApp Conversation End
+          x-spec-enum-id: 54d15a6d2b556055
+          nullable: true
+        initial_message:
+          type: string
+          nullable: true
+        system_prompt:
+          type: string
+          nullable: true
+        qualification_prompt:
+          type: string
+          nullable: true
+        campaign_started_date:
+          type: string
+          format: date-time
+          nullable: true
+        campaign_end_date:
+          type: string
+          format: date-time
+          nullable: true
+        daily_start_time:
+          type: string
+          format: time
+          nullable: true
+        daily_end_time:
+          type: string
+          format: time
+          nullable: true
+        lead_status_params:
+          nullable: true
+        contact_filter_params:
+          nullable: true
+        workflow_data:
+          nullable: true
+        organization:
+          type: string
+          format: uuid
+          readOnly: true
+          nullable: true
+          description: Organization this campaign belongs to
+        custom_field:
+          type: string
+          format: uuid
+          nullable: true
+          description: Custom field used for birthday campaigns
+      required:
+      - created_at
+      - google_sheet
+      - lead_generation_source
+      - leads_count
+      - meta_leadgen_ad
+      - name
+      - organization
+      - phone_integration
+      - setup_done
+      - updated_at
+      - uuid
+      - voicebot
+      - webhook_secret
+      - whatsapp_agent
+      - whatsapp_number
+      - zoho_webhook_url
+    CampaignExcludeValuesResponse:
+      type: object
+      properties:
+        exclude_values:
+          type: array
+          items:
+            type: string
+      required:
+      - exclude_values
+    CampaignRequest:
+      type: object
+      description: Allow callers to restrict serializer output via a `fields` kwarg.
+      properties:
+        start_date:
+          type: string
+          format: date-time
+          writeOnly: true
+          nullable: true
+        end_date:
+          type: string
+          format: date-time
+          writeOnly: true
+          nullable: true
+        timezone:
+          type: string
+          nullable: true
+        campaign_goal:
+          type: string
+          minLength: 1
+        is_retry:
+          type: boolean
+        retry_time:
+          type: string
+          format: time
+          nullable: true
+        max_retry_days:
+          type: integer
+          maximum: 365
+          minimum: 1
+          nullable: true
+        voicebot_id:
+          type: string
+          writeOnly: true
+          nullable: true
+          minLength: 1
+        whatsapp_agent_id:
+          type: string
+          writeOnly: true
+          nullable: true
+          minLength: 1
+        whatsapp_number_id:
+          type: string
+          writeOnly: true
+          nullable: true
+          minLength: 1
+        phone_integration_id:
+          type: integer
+          writeOnly: true
+          nullable: true
+        is_deleted:
+          type: boolean
+          title: Deleted
+        campaign_status:
+          enum:
+          - Not Started
+          - active
+          - Paused
+          - stopped
+          - completed
+          type: string
+          description: |-
+            * `Not Started` - Not Started
+            * `active` - Active
+            * `Paused` - Paused
+            * `stopped` - Stopped
+            * `completed` - Completed
+          x-spec-enum-id: eb67a817398b5e76
+        paused_reason:
+          enum:
+          - manual
+          - hours
+          - credits
+          - meta
+          - ''
+          - null
+          type: string
+          x-spec-enum-id: 8d2f2fea8525c939
+          nullable: true
+          description: |-
+            Why campaign_status is 'Paused' — 'hours' means the system paused it automatically when the allowed calling/messaging window closed, so it is eligible for auto-resume tomorrow; 'credits' means the organization ran out of credits mid-send; 'meta' means Meta reported errors that put the sending account at risk; 'manual' means a user paused it. Only 'hours' campaigns are auto-resumed — the rest must be resumed by a user.
+
+            * `manual` - Manual
+            * `hours` - Outside Allowed Hours
+            * `credits` - Out Of Credits
+            * `meta` - Meta Account Warning
+        template:
+          type: string
+          nullable: true
+          maxLength: 200
+        parameters:
+          nullable: true
+        template_components:
+          nullable: true
+        followup_enabled:
+          type: boolean
+          description: Send follow-up WhatsApp template if user doesn't reply within
+            configured time after seen/read.
+        followup_delay_hours:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          nullable: true
+          description: Delay in hours after seen/read status to send follow-up if
+            no reply.
+        followup_template:
+          type: string
+          nullable: true
+          maxLength: 200
+        followup_parameters:
+          nullable: true
+        followup_template_components:
+          nullable: true
+        name:
+          type: string
+          minLength: 1
+          pattern: ^[a-zA-Z0-9_-]*$
+          maxLength: 100
+        audience_source:
+          enum:
+          - CSV
+          - ZOHO
+          - META_LEADGEN_AD
+          - GOOGLE_AD
+          - LINKEDIN_AD
+          - GOOGLE_SHEET
+          - CONTACT
+          - WORKFLOW_WEBHOOK
+          - INBOUND_CALL
+          - WHATSAPP_CONVERSATION_END
+          - ''
+          - null
+          type: string
+          description: |-
+            * `CSV` - CSV
+            * `ZOHO` - ZOHO
+            * `META_LEADGEN_AD` - META_LEADGEN_AD
+            * `GOOGLE_AD` - GOOGLE_AD
+            * `LINKEDIN_AD` - LINKEDIN_AD
+            * `GOOGLE_SHEET` - Google Sheets
+            * `CONTACT` - Contact
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `INBOUND_CALL` - Inbound Call
+            * `WHATSAPP_CONVERSATION_END` - WhatsApp Conversation End
+          x-spec-enum-id: 54d15a6d2b556055
+          nullable: true
+        initial_message:
+          type: string
+          nullable: true
+        system_prompt:
+          type: string
+          nullable: true
+        qualification_prompt:
+          type: string
+          nullable: true
+        campaign_started_date:
+          type: string
+          format: date-time
+          nullable: true
+        campaign_end_date:
+          type: string
+          format: date-time
+          nullable: true
+        daily_start_time:
+          type: string
+          format: time
+          nullable: true
+        daily_end_time:
+          type: string
+          format: time
+          nullable: true
+        lead_status_params:
+          nullable: true
+        contact_filter_params:
+          nullable: true
+        workflow_data:
+          nullable: true
+        custom_field:
+          type: string
+          format: uuid
+          nullable: true
+          description: Custom field used for birthday campaigns
+      required:
+      - name
+    CampaignWorkflowCheckRequestRequest:
+      type: object
+      properties:
+        workflow_data: {}
+    CampaignWorkflowCheckResponse:
+      type: object
+      properties:
+        can_save:
+          type: boolean
+        can_start:
+          type: boolean
+        issues:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+      required:
+      - can_save
+      - can_start
+      - issues
+    Chatbot:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        watermark_url:
+          type: string
+          readOnly: true
+        watermark_text:
+          type: string
+          readOnly: true
+        message_topup:
+          type: string
+          readOnly: true
+        total_conversations:
+          type: string
+          readOnly: true
+        total_messages_consumed:
+          type: string
+          readOnly: true
+        rag_pipeline:
+          allOf:
+          - $ref: '#/components/schemas/RAGPipeline'
+          default:
+            reply_structuring_prompt: system_prompt_for_reply_without_additional_replies
+        reply_prompt_structure_choices:
+          type: string
+          readOnly: true
+        llm_model_data:
+          type: string
+          readOnly: true
+        llm_provider:
+          type: string
+          readOnly: true
+        versions:
+          type: string
+          readOnly: true
+        knowledge_bases:
+          type: string
+          readOnly: true
+        is_active:
+          type: boolean
+          title: Active
+        is_deleted:
+          type: boolean
+          title: Deleted
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        prompt:
+          type: string
+          nullable: true
+        name:
+          type: string
+          maxLength: 100
+        display_name:
+          type: string
+          nullable: true
+          maxLength: 100
+        suggested_messages:
+          type: string
+          nullable: true
+        instructions:
+          type: string
+          nullable: true
+        initial_message:
+          type: string
+          nullable: true
+        message_placeholder:
+          type: string
+          nullable: true
+        message_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        google_measurement_id:
+          type: string
+          nullable: true
+          maxLength: 10
+        send_button_color:
+          type: string
+          nullable: true
+          maxLength: 100
+        chat_icon_image:
+          type: string
+          format: uri
+          nullable: true
+        chat_header_icon:
+          type: string
+          format: uri
+          nullable: true
+        chat_bubble_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        chat_option_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        script_details:
+          nullable: true
+        theme:
+          enum:
+          - dark
+          - light
+          type: string
+          description: |-
+            * `dark` - DARK
+            * `light` - LIGHT
+          x-spec-enum-id: 345d601eb5aa4b87
+        last_trained_on:
+          type: string
+          format: date-time
+          nullable: true
+        lead_generation_title:
+          type: string
+          nullable: true
+        lead_generation_name:
+          type: boolean
+          nullable: true
+        lead_generation_email:
+          type: boolean
+          nullable: true
+        lead_generation_phone:
+          type: boolean
+          nullable: true
+        lead_generation_start_turn:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          description: Number of user+bot turns after which the lead form first appears.
+        lead_generation_repeat_interval:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          description: After the lead form first appears, show it again every this
+            many turns until submitted.
+        is_chatbot_open:
+          type: boolean
+        function_calls_count:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        average_response_time:
+          type: number
+          format: double
+        total_responses:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+        error:
+          type: string
+          nullable: true
+        lead_webhook_url:
+          type: string
+          nullable: true
+          maxLength: 255
+        cached_function_schema:
+          nullable: true
+        enable_shopify_mcp_tools:
+          type: boolean
+          description: Let this chatbot call the connected Shopify store's MCP tools
+            (product search, policies, etc). Off by default since it adds a network
+            call to every message.
+        organization:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization this chatbot belongs to
+        knowledge_base:
+          type: string
+          format: uuid
+          nullable: true
+        llm_model:
+          type: string
+          format: uuid
+          nullable: true
+        llm_api_key:
+          type: string
+          format: uuid
+          nullable: true
+      required:
+      - created_at
+      - id
+      - knowledge_bases
+      - llm_model_data
+      - llm_provider
+      - message_topup
+      - reply_prompt_structure_choices
+      - total_conversations
+      - total_messages_consumed
+      - updated_at
+      - versions
+      - watermark_text
+      - watermark_url
+    ChatbotInstantiate:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        is_active:
+          type: boolean
+          title: Active
+        is_deleted:
+          type: boolean
+          title: Deleted
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        prompt:
+          type: string
+          nullable: true
+        name:
+          type: string
+          maxLength: 100
+        display_name:
+          type: string
+          nullable: true
+          maxLength: 100
+        suggested_messages:
+          type: string
+          nullable: true
+        instructions:
+          type: string
+          nullable: true
+        initial_message:
+          type: string
+          nullable: true
+        message_placeholder:
+          type: string
+          nullable: true
+        message_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        google_measurement_id:
+          type: string
+          nullable: true
+          maxLength: 10
+        send_button_color:
+          type: string
+          nullable: true
+          maxLength: 100
+        chat_icon_image:
+          type: string
+          format: uri
+          nullable: true
+        chat_header_icon:
+          type: string
+          format: uri
+          nullable: true
+        chat_bubble_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        chat_option_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        pinecone_namespace:
+          type: string
+          nullable: true
+          maxLength: 100
+        script_details:
+          nullable: true
+        theme:
+          enum:
+          - dark
+          - light
+          type: string
+          description: |-
+            * `dark` - DARK
+            * `light` - LIGHT
+          x-spec-enum-id: 345d601eb5aa4b87
+        last_trained_on:
+          type: string
+          format: date-time
+          nullable: true
+        lead_generation_title:
+          type: string
+          nullable: true
+        lead_generation_name:
+          type: boolean
+          nullable: true
+        lead_generation_email:
+          type: boolean
+          nullable: true
+        lead_generation_phone:
+          type: boolean
+          nullable: true
+        lead_generation_start_turn:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          description: Number of user+bot turns after which the lead form first appears.
+        lead_generation_repeat_interval:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          description: After the lead form first appears, show it again every this
+            many turns until submitted.
+        is_chatbot_open:
+          type: boolean
+        function_calls_count:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        average_response_time:
+          type: number
+          format: double
+        total_responses:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+        error:
+          type: string
+          nullable: true
+        lead_webhook_url:
+          type: string
+          nullable: true
+          maxLength: 255
+        cached_function_schema:
+          nullable: true
+        enable_shopify_mcp_tools:
+          type: boolean
+          description: Let this chatbot call the connected Shopify store's MCP tools
+            (product search, policies, etc). Off by default since it adds a network
+            call to every message.
+        user_id:
+          type: integer
+          nullable: true
+        organization:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization this chatbot belongs to
+        rag_pipeline:
+          type: integer
+          nullable: true
+        knowledge_base:
+          type: string
+          format: uuid
+          nullable: true
+        llm_model:
+          type: string
+          format: uuid
+          nullable: true
+        llm_api_key:
+          type: string
+          format: uuid
+          nullable: true
+        knowledge_bases:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: Optional list of knowledge bases this chatbot can use for RAG/tool
+            enrichment.
+      required:
+      - created_at
+      - id
+      - updated_at
+    ChatbotList:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        name:
+          type: string
+          maxLength: 100
+      required:
+      - id
+    ChatbotRequest:
+      type: object
+      properties:
+        rag_pipeline:
+          allOf:
+          - $ref: '#/components/schemas/RAGPipelineRequest'
+          default:
+            reply_structuring_prompt: system_prompt_for_reply_without_additional_replies
+        is_active:
+          type: boolean
+          title: Active
+        is_deleted:
+          type: boolean
+          title: Deleted
+        prompt:
+          type: string
+          nullable: true
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        display_name:
+          type: string
+          nullable: true
+          maxLength: 100
+        suggested_messages:
+          type: string
+          nullable: true
+        instructions:
+          type: string
+          nullable: true
+        initial_message:
+          type: string
+          nullable: true
+        message_placeholder:
+          type: string
+          nullable: true
+        message_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        google_measurement_id:
+          type: string
+          nullable: true
+          maxLength: 10
+        send_button_color:
+          type: string
+          nullable: true
+          maxLength: 100
+        chat_icon_image:
+          type: string
+          format: binary
+          nullable: true
+        chat_header_icon:
+          type: string
+          format: binary
+          nullable: true
+        chat_bubble_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        chat_option_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        script_details:
+          nullable: true
+        theme:
+          enum:
+          - dark
+          - light
+          type: string
+          description: |-
+            * `dark` - DARK
+            * `light` - LIGHT
+          x-spec-enum-id: 345d601eb5aa4b87
+        last_trained_on:
+          type: string
+          format: date-time
+          nullable: true
+        lead_generation_title:
+          type: string
+          nullable: true
+        lead_generation_name:
+          type: boolean
+          nullable: true
+        lead_generation_email:
+          type: boolean
+          nullable: true
+        lead_generation_phone:
+          type: boolean
+          nullable: true
+        lead_generation_start_turn:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          description: Number of user+bot turns after which the lead form first appears.
+        lead_generation_repeat_interval:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          description: After the lead form first appears, show it again every this
+            many turns until submitted.
+        is_chatbot_open:
+          type: boolean
+        function_calls_count:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        average_response_time:
+          type: number
+          format: double
+        total_responses:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+        error:
+          type: string
+          nullable: true
+        lead_webhook_url:
+          type: string
+          nullable: true
+          maxLength: 255
+        cached_function_schema:
+          nullable: true
+        enable_shopify_mcp_tools:
+          type: boolean
+          description: Let this chatbot call the connected Shopify store's MCP tools
+            (product search, policies, etc). Off by default since it adds a network
+            call to every message.
+        organization:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization this chatbot belongs to
+        knowledge_base:
+          type: string
+          format: uuid
+          nullable: true
+        llm_model:
+          type: string
+          format: uuid
+          nullable: true
+        llm_api_key:
+          type: string
+          format: uuid
+          nullable: true
+    ChatbotVersion:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        instructions:
+          type: string
+          nullable: true
+        is_active_version:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - created_at
+      - id
+    Contact:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        first_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        last_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        phone_number:
+          type: string
+          description: The primary unique identifier for a contact within an organization
+          maxLength: 50
+        email:
+          type: string
+          format: email
+          nullable: true
+          description: The contact's email address.
+          maxLength: 254
+        tags:
+          type: array
+          items:
+            $ref: '#/components/schemas/Tag'
+          readOnly: true
+        custom_fields:
+          readOnly: true
+        source:
+          enum:
+          - CSV
+          - META_ADS
+          - GOOGLE_ADS
+          - ZOHO_CRM
+          - LINKEDIN_ADS
+          - GOOGLE_SHEET
+          - WEB_CALL
+          - PHONE_CALL
+          - WHATSAPP
+          - WORKFLOW_WEBHOOK
+          - VOICE_CALL
+          - MANUAL
+          - MCP
+          - ''
+          - null
+          type: string
+          x-spec-enum-id: 607e3f23a0676ebf
+          nullable: true
+          description: |-
+            Source from which the contact was created
+
+            * `CSV` - CSV
+            * `META_ADS` - Meta Ads
+            * `GOOGLE_ADS` - Google Ads
+            * `ZOHO_CRM` - Zoho CRM
+            * `LINKEDIN_ADS` - LinkedIn Ads
+            * `GOOGLE_SHEET` - Google Sheet
+            * `WEB_CALL` - Web Call
+            * `PHONE_CALL` - Phone Call
+            * `WHATSAPP` - WhatsApp
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `VOICE_CALL` - Voice Call
+            * `MANUAL` - Manual
+            * `MCP` - MCP
+        assignee:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization member responsible for this contact
+        assignee_name:
+          type: string
+          nullable: true
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - assignee_name
+      - created_at
+      - custom_fields
+      - id
+      - phone_number
+      - tags
+      - updated_at
+    ContactAssignee:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+      required:
+      - id
+      - name
+    ContactCreateUpdate:
+      type: object
+      properties:
+        first_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        last_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        phone_number:
+          type: string
+          description: The primary unique identifier for a contact within an organization
+          maxLength: 50
+        email:
+          type: string
+          format: email
+          nullable: true
+          description: The contact's email address.
+          maxLength: 254
+        tags:
+          type: array
+          items:
+            type: string
+          description: List of tag names to associate with the contact
+        custom_fields:
+          description: Custom field values as key-value pairs
+        source:
+          enum:
+          - CSV
+          - META_ADS
+          - GOOGLE_ADS
+          - ZOHO_CRM
+          - LINKEDIN_ADS
+          - GOOGLE_SHEET
+          - WEB_CALL
+          - PHONE_CALL
+          - WHATSAPP
+          - WORKFLOW_WEBHOOK
+          - VOICE_CALL
+          - MANUAL
+          - MCP
+          - ''
+          - null
+          type: string
+          x-spec-enum-id: 607e3f23a0676ebf
+          nullable: true
+          description: |-
+            Source from which the contact was created
+
+            * `CSV` - CSV
+            * `META_ADS` - Meta Ads
+            * `GOOGLE_ADS` - Google Ads
+            * `ZOHO_CRM` - Zoho CRM
+            * `LINKEDIN_ADS` - LinkedIn Ads
+            * `GOOGLE_SHEET` - Google Sheet
+            * `WEB_CALL` - Web Call
+            * `PHONE_CALL` - Phone Call
+            * `WHATSAPP` - WhatsApp
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `VOICE_CALL` - Voice Call
+            * `MANUAL` - Manual
+            * `MCP` - MCP
+        assignee:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization member responsible for this contact
+      required:
+      - phone_number
+    ContactCreateUpdateRequest:
+      type: object
+      properties:
+        first_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        last_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        phone_number:
+          type: string
+          minLength: 1
+          description: The primary unique identifier for a contact within an organization
+          maxLength: 50
+        email:
+          type: string
+          format: email
+          nullable: true
+          description: The contact's email address.
+          maxLength: 254
+        tags:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          description: List of tag names to associate with the contact
+        custom_fields:
+          description: Custom field values as key-value pairs
+        source:
+          enum:
+          - CSV
+          - META_ADS
+          - GOOGLE_ADS
+          - ZOHO_CRM
+          - LINKEDIN_ADS
+          - GOOGLE_SHEET
+          - WEB_CALL
+          - PHONE_CALL
+          - WHATSAPP
+          - WORKFLOW_WEBHOOK
+          - VOICE_CALL
+          - MANUAL
+          - MCP
+          - ''
+          - null
+          type: string
+          x-spec-enum-id: 607e3f23a0676ebf
+          nullable: true
+          description: |-
+            Source from which the contact was created
+
+            * `CSV` - CSV
+            * `META_ADS` - Meta Ads
+            * `GOOGLE_ADS` - Google Ads
+            * `ZOHO_CRM` - Zoho CRM
+            * `LINKEDIN_ADS` - LinkedIn Ads
+            * `GOOGLE_SHEET` - Google Sheet
+            * `WEB_CALL` - Web Call
+            * `PHONE_CALL` - Phone Call
+            * `WHATSAPP` - WhatsApp
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `VOICE_CALL` - Voice Call
+            * `MANUAL` - Manual
+            * `MCP` - MCP
+        assignee:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization member responsible for this contact
+      required:
+      - phone_number
+    ContactFilter:
+      type: object
+      description: Which contacts a campaign reaches.
+      properties:
+        filter_rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/ContactFilterRule'
+        filter_logic:
+          enum:
+          - AND
+          - OR
+          type: string
+          description: |-
+            * `AND` - AND
+            * `OR` - OR
+          x-spec-enum-id: 150c08092580f978
+          default: AND
+        tag_group:
+          allOf:
+          - $ref: '#/components/schemas/ContactTagGroup'
+          nullable: true
+        exclude_values:
+          type: array
+          items:
+            type: string
+          description: Phone numbers or emails to leave out.
+    ContactFilterRequest:
+      type: object
+      description: Which contacts a campaign reaches.
+      properties:
+        filter_rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/ContactFilterRuleRequest'
+        filter_logic:
+          enum:
+          - AND
+          - OR
+          type: string
+          description: |-
+            * `AND` - AND
+            * `OR` - OR
+          x-spec-enum-id: 150c08092580f978
+          default: AND
+        tag_group:
+          allOf:
+          - $ref: '#/components/schemas/ContactTagGroupRequest'
+          nullable: true
+        exclude_values:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          description: Phone numbers or emails to leave out.
+    ContactFilterRequestRequest:
+      type: object
+      description: Body of the contact filter endpoint.
+      properties:
+        filters:
+          type: array
+          items:
+            $ref: '#/components/schemas/ContactFilterRuleRequest'
+        filter_logic:
+          enum:
+          - AND
+          - OR
+          type: string
+          description: |-
+            * `AND` - AND
+            * `OR` - OR
+          x-spec-enum-id: 150c08092580f978
+          default: AND
+        tags:
+          type: array
+          items:
+            type: string
+            minLength: 1
+        tag_logic:
+          enum:
+          - AND
+          - OR
+          type: string
+          description: |-
+            * `AND` - AND
+            * `OR` - OR
+          x-spec-enum-id: 150c08092580f978
+          default: OR
+        exclude_values:
+          type: array
+          items:
+            type: string
+            minLength: 1
+    ContactFilterRule:
+      type: object
+      properties:
+        field:
+          type: string
+          description: first_name, last_name, phone_number, email, created_at, source,
+            assignee, or custom_<custom field id>.
+        operator:
+          type: string
+          description: 'contains, not_contains, equals, not_equals, starts_with, ends_with;
+            for created_at: equals, not_equals, greater_than, less_than; for source
+            and assignee: equals, not_equals. For a custom field the operators depend
+            on its type: text: contains, not_contains, equals, not_equals, starts_with,
+            ends_with; number: equals, not_equals, greater_than, less_than; date (YYYY-MM-DD):
+            equals, not_equals, greater_than (after), less_than (before); boolean
+            and single_select: equals, not_equals; multi_select: contains, not_contains,
+            equals, not_equals.'
+        value:
+          type: string
+      required:
+      - field
+      - operator
+      - value
+    ContactFilterRuleRequest:
+      type: object
+      properties:
+        field:
+          type: string
+          minLength: 1
+          description: first_name, last_name, phone_number, email, created_at, source,
+            assignee, or custom_<custom field id>.
+        operator:
+          type: string
+          minLength: 1
+          description: 'contains, not_contains, equals, not_equals, starts_with, ends_with;
+            for created_at: equals, not_equals, greater_than, less_than; for source
+            and assignee: equals, not_equals. For a custom field the operators depend
+            on its type: text: contains, not_contains, equals, not_equals, starts_with,
+            ends_with; number: equals, not_equals, greater_than, less_than; date (YYYY-MM-DD):
+            equals, not_equals, greater_than (after), less_than (before); boolean
+            and single_select: equals, not_equals; multi_select: contains, not_contains,
+            equals, not_equals.'
+        value:
+          type: string
+          minLength: 1
+      required:
+      - field
+      - operator
+      - value
+    ContactFromCallRequestRequest:
+      type: object
+      properties:
+        phone_call_id:
+          type: string
+          minLength: 1
+        caller_number:
+          type: string
+          minLength: 1
+      required:
+      - caller_number
+      - phone_call_id
+    ContactFromCallResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        contact_id:
+          type: integer
+      required:
+      - message
+    ContactMetaResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          nullable: true
+        email:
+          type: string
+          format: email
+          nullable: true
+        tags:
+          type: array
+          items:
+            type: string
+        custom_fields: {}
+        source:
+          type: string
+          nullable: true
+      required:
+      - custom_fields
+      - email
+      - id
+      - source
+      - tags
+    ContactRequest:
+      type: object
+      properties:
+        first_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        last_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        phone_number:
+          type: string
+          minLength: 1
+          description: The primary unique identifier for a contact within an organization
+          maxLength: 50
+        email:
+          type: string
+          format: email
+          nullable: true
+          description: The contact's email address.
+          maxLength: 254
+        source:
+          enum:
+          - CSV
+          - META_ADS
+          - GOOGLE_ADS
+          - ZOHO_CRM
+          - LINKEDIN_ADS
+          - GOOGLE_SHEET
+          - WEB_CALL
+          - PHONE_CALL
+          - WHATSAPP
+          - WORKFLOW_WEBHOOK
+          - VOICE_CALL
+          - MANUAL
+          - MCP
+          - ''
+          - null
+          type: string
+          x-spec-enum-id: 607e3f23a0676ebf
+          nullable: true
+          description: |-
+            Source from which the contact was created
+
+            * `CSV` - CSV
+            * `META_ADS` - Meta Ads
+            * `GOOGLE_ADS` - Google Ads
+            * `ZOHO_CRM` - Zoho CRM
+            * `LINKEDIN_ADS` - LinkedIn Ads
+            * `GOOGLE_SHEET` - Google Sheet
+            * `WEB_CALL` - Web Call
+            * `PHONE_CALL` - Phone Call
+            * `WHATSAPP` - WhatsApp
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `VOICE_CALL` - Voice Call
+            * `MANUAL` - Manual
+            * `MCP` - MCP
+        assignee:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization member responsible for this contact
+      required:
+      - phone_number
+    ContactTagGroup:
+      type: object
+      properties:
+        tags:
+          type: array
+          items:
+            type: string
+          description: Tag ids.
+        logic:
+          enum:
+          - AND
+          - OR
+          type: string
+          x-spec-enum-id: 150c08092580f978
+          default: OR
+          description: |-
+            OR: contact has any of the tags. AND: has all of them.
+
+            * `AND` - AND
+            * `OR` - OR
+      required:
+      - tags
+    ContactTagGroupRequest:
+      type: object
+      properties:
+        tags:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          description: Tag ids.
+        logic:
+          enum:
+          - AND
+          - OR
+          type: string
+          x-spec-enum-id: 150c08092580f978
+          default: OR
+          description: |-
+            OR: contact has any of the tags. AND: has all of them.
+
+            * `AND` - AND
+            * `OR` - OR
+      required:
+      - tags
+    CustomField:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        name:
+          type: string
+          description: The field's display name (e.g., 'Company Size')
+          maxLength: 255
+        type:
+          enum:
+          - text
+          - number
+          - date
+          - boolean
+          - single_select
+          - multi_select
+          type: string
+          x-spec-enum-id: b3ca1db317e0c214
+          description: |-
+            Field data type
+
+            * `text` - Text
+            * `number` - Number
+            * `date` - Date
+            * `boolean` - Boolean
+            * `single_select` - Single Select
+            * `multi_select` - Multi Select
+        options:
+          nullable: true
+          description: Stores an array of possible values for single_select and multi_select
+            types
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - created_at
+      - id
+      - name
+      - type
+      - updated_at
+    CustomFieldRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: The field's display name (e.g., 'Company Size')
+          maxLength: 255
+        type:
+          enum:
+          - text
+          - number
+          - date
+          - boolean
+          - single_select
+          - multi_select
+          type: string
+          x-spec-enum-id: b3ca1db317e0c214
+          description: |-
+            Field data type
+
+            * `text` - Text
+            * `number` - Number
+            * `date` - Date
+            * `boolean` - Boolean
+            * `single_select` - Single Select
+            * `multi_select` - Multi Select
+        options:
+          nullable: true
+          description: Stores an array of possible values for single_select and multi_select
+            types
+      required:
+      - name
+      - type
+    DuplicateCampaignRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: Name of the copy. Defaults to duplicate-<original name>.
+    GenerateQualificationPromptRequestRequest:
+      type: object
+      properties:
+        previous_node_type:
+          type: string
+          nullable: true
+          minLength: 1
+        previous_node_data: {}
+        extract_keys:
+          type: array
+          items: {}
+        campaign_id:
+          type: string
+          format: uuid
+          nullable: true
+    GenerateQualificationPromptResponse:
+      type: object
+      properties:
+        prompt:
+          type: string
+      required:
+      - prompt
+    GoogleSheetCampaign:
+      type: object
+      properties:
+        spreadsheet_id:
+          type: string
+          maxLength: 255
+        sheet_id:
+          type: string
+          maxLength: 255
+        spreadsheet_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        sheet_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        mapping:
+          nullable: true
+          description: Mapping of fields to sheet columns
+        phone_number_field:
+          type: string
+          nullable: true
+          maxLength: 255
+        name_field:
+          type: string
+          nullable: true
+          maxLength: 255
+        access_type:
+          enum:
+          - oauth
+          - service_account
+          type: string
+          x-spec-enum-id: ab12cc45120cc50c
+          description: |-
+            How this sheet is accessed: via OAuth or service account.
+
+            * `oauth` - OAuth
+            * `service_account` - Service Account
+        sync_status:
+          type: string
+          description: Google sheet sync status for this campaign.
+          maxLength: 50
+        sync_error:
+          type: string
+          nullable: true
+        google_account_id:
+          type: integer
+          readOnly: true
+        google_account_email:
+          type: string
+          readOnly: true
+        last_processed_row:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          description: Index of the last row processed from the sheet.
+        total_rows:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          nullable: true
+          description: Cached count of data rows found in the sheet (excluding header),
+            refreshed each poll.
+        rows_per_poll:
+          type: string
+          readOnly: true
+        poll_interval_minutes:
+          type: string
+          readOnly: true
+      required:
+      - google_account_email
+      - google_account_id
+      - poll_interval_minutes
+      - rows_per_poll
+      - sheet_id
+      - spreadsheet_id
+    GoogleSignIn:
+      type: object
+      properties:
+        access_token:
+          type: string
+          minLength: 6
+        tenant:
+          type: string
+      required:
+      - access_token
+    GoogleSignInRequest:
+      type: object
+      properties:
+        access_token:
+          type: string
+          minLength: 6
+        tenant:
+          type: string
+          minLength: 1
+      required:
+      - access_token
+    Lead:
+      type: object
+      properties:
+        uuid:
+          type: string
+          format: uuid
+          readOnly: true
+        is_queued:
+          type: boolean
+          readOnly: true
+        whatsapp_message_status:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        phone_number:
+          type: string
+          maxLength: 20
+        status:
+          enum:
+          - Contacted
+          - Not Contacted
+          - Replied
+          - Failed
+          - Paused
+          type: string
+          description: |-
+            * `Contacted` - Contacted
+            * `Not Contacted` - Not Contacted
+            * `Replied` - Replied
+            * `Failed` - Failed
+            * `Paused` - Paused
+          x-spec-enum-id: 877c074b154f42e5
+        lead_status:
+          enum:
+          - Warm
+          - Hot
+          - Cold
+          - Unknown
+          - ''
+          - null
+          type: string
+          description: |-
+            * `Warm` - Warm
+            * `Hot` - Hot
+            * `Cold` - Cold
+            * `Unknown` - Unknown
+          x-spec-enum-id: 36c6a7a406fae702
+          nullable: true
+        lead_status_params: {}
+        source:
+          enum:
+          - CSV
+          - ZOHO
+          - META_LEADGEN_AD
+          - GOOGLE_AD
+          - LINKEDIN_AD
+          - GOOGLE_SHEET
+          - CONTACT
+          - WORKFLOW_WEBHOOK
+          - INBOUND_CALL
+          - WHATSAPP_CONVERSATION_END
+          type: string
+          description: |-
+            * `CSV` - CSV
+            * `ZOHO` - ZOHO
+            * `META_LEADGEN_AD` - META_LEADGEN_AD
+            * `GOOGLE_AD` - GOOGLE_AD
+            * `LINKEDIN_AD` - LINKEDIN_AD
+            * `GOOGLE_SHEET` - Google Sheets
+            * `CONTACT` - Contact
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `INBOUND_CALL` - Inbound Call
+            * `WHATSAPP_CONVERSATION_END` - WhatsApp Conversation End
+          x-spec-enum-id: 54d15a6d2b556055
+        name:
+          type: string
+          nullable: true
+          maxLength: 100
+        extra_info: {}
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        campaign_lead_status_params:
+          nullable: true
+          readOnly: true
+        campaign_qualification_prompt:
+          type: string
+          nullable: true
+          readOnly: true
+        campaign_insights_enabled:
+          type: boolean
+          readOnly: true
+        last_contacted:
+          type: string
+          format: date-time
+          nullable: true
+        contact:
+          allOf:
+          - $ref: '#/components/schemas/Contact'
+          readOnly: true
+        end_call_status:
+          type: string
+          readOnly: true
+        campaign:
+          type: string
+          format: uuid
+          nullable: true
+        workflow_status:
+          enum:
+          - not_started
+          - running
+          - completed
+          - failed
+          - cancelled
+          - terminated
+          - timed_out
+          - ''
+          type: string
+          x-spec-enum-id: 6c8aeeeda69681ac
+          description: |-
+            Temporal execution status of this lead's workflow builder run, pushed by the workflow itself so list views don't need to query Temporal.
+
+            * `not_started` - Not Started
+            * `running` - Running
+            * `completed` - Completed
+            * `failed` - Failed
+            * `cancelled` - Cancelled
+            * `terminated` - Terminated
+            * `timed_out` - Timed Out
+        last_executed_node:
+          type: string
+          nullable: true
+          readOnly: true
+        last_executed_at:
+          type: string
+          nullable: true
+          readOnly: true
+      required:
+      - campaign_insights_enabled
+      - campaign_lead_status_params
+      - campaign_qualification_prompt
+      - contact
+      - created_at
+      - end_call_status
+      - is_queued
+      - last_executed_at
+      - last_executed_node
+      - phone_number
+      - uuid
+      - whatsapp_message_status
+    LeadQualificationTemplate:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        label:
+          type: string
+          nullable: true
+          maxLength: 100
+        value:
+          type: string
+          nullable: true
+          maxLength: 100
+        prompt:
+          type: string
+          nullable: true
+        params:
+          nullable: true
+      required:
+      - created_at
+      - id
+      - updated_at
+    LeadQualificationTemplateRequest:
+      type: object
+      properties:
+        label:
+          type: string
+          nullable: true
+          maxLength: 100
+        value:
+          type: string
+          nullable: true
+          maxLength: 100
+        prompt:
+          type: string
+          nullable: true
+        params:
+          nullable: true
+    LeadRequest:
+      type: object
+      properties:
+        phone_number:
+          type: string
+          minLength: 1
+          maxLength: 20
+        status:
+          enum:
+          - Contacted
+          - Not Contacted
+          - Replied
+          - Failed
+          - Paused
+          type: string
+          description: |-
+            * `Contacted` - Contacted
+            * `Not Contacted` - Not Contacted
+            * `Replied` - Replied
+            * `Failed` - Failed
+            * `Paused` - Paused
+          x-spec-enum-id: 877c074b154f42e5
+        lead_status:
+          enum:
+          - Warm
+          - Hot
+          - Cold
+          - Unknown
+          - ''
+          - null
+          type: string
+          description: |-
+            * `Warm` - Warm
+            * `Hot` - Hot
+            * `Cold` - Cold
+            * `Unknown` - Unknown
+          x-spec-enum-id: 36c6a7a406fae702
+          nullable: true
+        lead_status_params: {}
+        source:
+          enum:
+          - CSV
+          - ZOHO
+          - META_LEADGEN_AD
+          - GOOGLE_AD
+          - LINKEDIN_AD
+          - GOOGLE_SHEET
+          - CONTACT
+          - WORKFLOW_WEBHOOK
+          - INBOUND_CALL
+          - WHATSAPP_CONVERSATION_END
+          type: string
+          description: |-
+            * `CSV` - CSV
+            * `ZOHO` - ZOHO
+            * `META_LEADGEN_AD` - META_LEADGEN_AD
+            * `GOOGLE_AD` - GOOGLE_AD
+            * `LINKEDIN_AD` - LINKEDIN_AD
+            * `GOOGLE_SHEET` - Google Sheets
+            * `CONTACT` - Contact
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `INBOUND_CALL` - Inbound Call
+            * `WHATSAPP_CONVERSATION_END` - WhatsApp Conversation End
+          x-spec-enum-id: 54d15a6d2b556055
+        name:
+          type: string
+          nullable: true
+          maxLength: 100
+        extra_info: {}
+        last_contacted:
+          type: string
+          format: date-time
+          nullable: true
+        campaign:
+          type: string
+          format: uuid
+          nullable: true
+        workflow_status:
+          enum:
+          - not_started
+          - running
+          - completed
+          - failed
+          - cancelled
+          - terminated
+          - timed_out
+          - ''
+          type: string
+          x-spec-enum-id: 6c8aeeeda69681ac
+          description: |-
+            Temporal execution status of this lead's workflow builder run, pushed by the workflow itself so list views don't need to query Temporal.
+
+            * `not_started` - Not Started
+            * `running` - Running
+            * `completed` - Completed
+            * `failed` - Failed
+            * `cancelled` - Cancelled
+            * `terminated` - Terminated
+            * `timed_out` - Timed Out
+      required:
+      - phone_number
+    LeadStatus:
+      type: object
+      properties:
+        uuid:
+          type: string
+          format: uuid
+          readOnly: true
+        whatsapp_message_status:
+          allOf:
+          - $ref: '#/components/schemas/WhatsappStatusMessage'
+          readOnly: true
+      required:
+      - uuid
+      - whatsapp_message_status
+    LeadWorkflowStatusResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        nodes:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+      required:
+      - nodes
+      - status
+    MetaLeadgenAd:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        is_active:
+          type: boolean
+          title: Active
+        is_deleted:
+          type: boolean
+          title: Deleted
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        page_access_token:
+          type: string
+          nullable: true
+          maxLength: 500
+        verify_token:
+          type: string
+          maxLength: 100
+        phone_number_field:
+          type: string
+          maxLength: 100
+        name_field:
+          type: string
+          maxLength: 100
+        app_id:
+          type: string
+          nullable: true
+          maxLength: 100
+        app_secret:
+          type: string
+          nullable: true
+          maxLength: 100
+        page_id:
+          type: string
+          nullable: true
+          maxLength: 100
+        user:
+          type: integer
+          nullable: true
+        organization:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization this Meta Lead Gen Ad belongs to
+        campaign:
+          type: string
+          format: uuid
+          nullable: true
+      required:
+      - created_at
+      - id
+      - updated_at
+      - verify_token
+    Organization:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        name:
+          type: string
+          maxLength: 255
+        description:
+          type: string
+          nullable: true
+        owner:
+          type: integer
+          readOnly: true
+          nullable: true
+        owner_username:
+          type: string
+          readOnly: true
+        available_credits:
+          type: string
+          readOnly: true
+        logo:
+          type: string
+          format: uri
+          nullable: true
+        website:
+          type: string
+          format: uri
+          nullable: true
+          maxLength: 200
+        timezone:
+          type: string
+          maxLength: 64
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        member_count:
+          type: string
+          readOnly: true
+        is_member:
+          type: string
+          readOnly: true
+        is_owner:
+          type: string
+          readOnly: true
+        current_user_role:
+          type: string
+          readOnly: true
+        can_use_own_api_key:
+          type: boolean
+          nullable: true
+        plan_name:
+          type: string
+          readOnly: true
+        verification_reward_given:
+          type: boolean
+        whatsapp_integration_allowed:
+          type: string
+          readOnly: true
+        whatsapp_addon:
+          type: string
+          readOnly: true
+      required:
+      - available_credits
+      - created_at
+      - current_user_role
+      - id
+      - is_member
+      - is_owner
+      - member_count
+      - name
+      - owner
+      - owner_username
+      - plan_name
+      - updated_at
+      - whatsapp_addon
+      - whatsapp_integration_allowed
+    PaginatedContactAssigneeList:
+      type: object
+      required:
+      - count
+      - results
+      properties:
+        count:
+          type: integer
+          example: 123
+        next:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=4
+        previous:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=2
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/ContactAssignee'
+    PaginatedContactList:
+      type: object
+      required:
+      - count
+      - results
+      properties:
+        count:
+          type: integer
+          example: 123
+        next:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=4
+        previous:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=2
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/Contact'
+    PaginatedLeadList:
+      type: object
+      required:
+      - count
+      - results
+      properties:
+        count:
+          type: integer
+          example: 123
+        next:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=4
+        previous:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=2
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/Lead'
+    PatchedCampaignRequest:
+      type: object
+      description: Allow callers to restrict serializer output via a `fields` kwarg.
+      properties:
+        start_date:
+          type: string
+          format: date-time
+          writeOnly: true
+          nullable: true
+        end_date:
+          type: string
+          format: date-time
+          writeOnly: true
+          nullable: true
+        timezone:
+          type: string
+          nullable: true
+        campaign_goal:
+          type: string
+          minLength: 1
+        is_retry:
+          type: boolean
+        retry_time:
+          type: string
+          format: time
+          nullable: true
+        max_retry_days:
+          type: integer
+          maximum: 365
+          minimum: 1
+          nullable: true
+        voicebot_id:
+          type: string
+          writeOnly: true
+          nullable: true
+          minLength: 1
+        whatsapp_agent_id:
+          type: string
+          writeOnly: true
+          nullable: true
+          minLength: 1
+        whatsapp_number_id:
+          type: string
+          writeOnly: true
+          nullable: true
+          minLength: 1
+        phone_integration_id:
+          type: integer
+          writeOnly: true
+          nullable: true
+        is_deleted:
+          type: boolean
+          title: Deleted
+        campaign_status:
+          enum:
+          - Not Started
+          - active
+          - Paused
+          - stopped
+          - completed
+          type: string
+          description: |-
+            * `Not Started` - Not Started
+            * `active` - Active
+            * `Paused` - Paused
+            * `stopped` - Stopped
+            * `completed` - Completed
+          x-spec-enum-id: eb67a817398b5e76
+        paused_reason:
+          enum:
+          - manual
+          - hours
+          - credits
+          - meta
+          - ''
+          - null
+          type: string
+          x-spec-enum-id: 8d2f2fea8525c939
+          nullable: true
+          description: |-
+            Why campaign_status is 'Paused' — 'hours' means the system paused it automatically when the allowed calling/messaging window closed, so it is eligible for auto-resume tomorrow; 'credits' means the organization ran out of credits mid-send; 'meta' means Meta reported errors that put the sending account at risk; 'manual' means a user paused it. Only 'hours' campaigns are auto-resumed — the rest must be resumed by a user.
+
+            * `manual` - Manual
+            * `hours` - Outside Allowed Hours
+            * `credits` - Out Of Credits
+            * `meta` - Meta Account Warning
+        template:
+          type: string
+          nullable: true
+          maxLength: 200
+        parameters:
+          nullable: true
+        template_components:
+          nullable: true
+        followup_enabled:
+          type: boolean
+          description: Send follow-up WhatsApp template if user doesn't reply within
+            configured time after seen/read.
+        followup_delay_hours:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          nullable: true
+          description: Delay in hours after seen/read status to send follow-up if
+            no reply.
+        followup_template:
+          type: string
+          nullable: true
+          maxLength: 200
+        followup_parameters:
+          nullable: true
+        followup_template_components:
+          nullable: true
+        name:
+          type: string
+          minLength: 1
+          pattern: ^[a-zA-Z0-9_-]*$
+          maxLength: 100
+        audience_source:
+          enum:
+          - CSV
+          - ZOHO
+          - META_LEADGEN_AD
+          - GOOGLE_AD
+          - LINKEDIN_AD
+          - GOOGLE_SHEET
+          - CONTACT
+          - WORKFLOW_WEBHOOK
+          - INBOUND_CALL
+          - WHATSAPP_CONVERSATION_END
+          - ''
+          - null
+          type: string
+          description: |-
+            * `CSV` - CSV
+            * `ZOHO` - ZOHO
+            * `META_LEADGEN_AD` - META_LEADGEN_AD
+            * `GOOGLE_AD` - GOOGLE_AD
+            * `LINKEDIN_AD` - LINKEDIN_AD
+            * `GOOGLE_SHEET` - Google Sheets
+            * `CONTACT` - Contact
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `INBOUND_CALL` - Inbound Call
+            * `WHATSAPP_CONVERSATION_END` - WhatsApp Conversation End
+          x-spec-enum-id: 54d15a6d2b556055
+          nullable: true
+        initial_message:
+          type: string
+          nullable: true
+        system_prompt:
+          type: string
+          nullable: true
+        qualification_prompt:
+          type: string
+          nullable: true
+        campaign_started_date:
+          type: string
+          format: date-time
+          nullable: true
+        campaign_end_date:
+          type: string
+          format: date-time
+          nullable: true
+        daily_start_time:
+          type: string
+          format: time
+          nullable: true
+        daily_end_time:
+          type: string
+          format: time
+          nullable: true
+        lead_status_params:
+          nullable: true
+        contact_filter_params:
+          nullable: true
+        workflow_data:
+          nullable: true
+        custom_field:
+          type: string
+          format: uuid
+          nullable: true
+          description: Custom field used for birthday campaigns
+    PatchedChatbotRequest:
+      type: object
+      properties:
+        rag_pipeline:
+          allOf:
+          - $ref: '#/components/schemas/RAGPipelineRequest'
+          default:
+            reply_structuring_prompt: system_prompt_for_reply_without_additional_replies
+        is_active:
+          type: boolean
+          title: Active
+        is_deleted:
+          type: boolean
+          title: Deleted
+        prompt:
+          type: string
+          nullable: true
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        display_name:
+          type: string
+          nullable: true
+          maxLength: 100
+        suggested_messages:
+          type: string
+          nullable: true
+        instructions:
+          type: string
+          nullable: true
+        initial_message:
+          type: string
+          nullable: true
+        message_placeholder:
+          type: string
+          nullable: true
+        message_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        google_measurement_id:
+          type: string
+          nullable: true
+          maxLength: 10
+        send_button_color:
+          type: string
+          nullable: true
+          maxLength: 100
+        chat_icon_image:
+          type: string
+          format: binary
+          nullable: true
+        chat_header_icon:
+          type: string
+          format: binary
+          nullable: true
+        chat_bubble_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        chat_option_color:
+          type: string
+          nullable: true
+          maxLength: 20
+        script_details:
+          nullable: true
+        theme:
+          enum:
+          - dark
+          - light
+          type: string
+          description: |-
+            * `dark` - DARK
+            * `light` - LIGHT
+          x-spec-enum-id: 345d601eb5aa4b87
+        last_trained_on:
+          type: string
+          format: date-time
+          nullable: true
+        lead_generation_title:
+          type: string
+          nullable: true
+        lead_generation_name:
+          type: boolean
+          nullable: true
+        lead_generation_email:
+          type: boolean
+          nullable: true
+        lead_generation_phone:
+          type: boolean
+          nullable: true
+        lead_generation_start_turn:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          description: Number of user+bot turns after which the lead form first appears.
+        lead_generation_repeat_interval:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+          description: After the lead form first appears, show it again every this
+            many turns until submitted.
+        is_chatbot_open:
+          type: boolean
+        function_calls_count:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        average_response_time:
+          type: number
+          format: double
+        total_responses:
+          type: integer
+          maximum: 2147483647
+          minimum: 0
+        error:
+          type: string
+          nullable: true
+        lead_webhook_url:
+          type: string
+          nullable: true
+          maxLength: 255
+        cached_function_schema:
+          nullable: true
+        enable_shopify_mcp_tools:
+          type: boolean
+          description: Let this chatbot call the connected Shopify store's MCP tools
+            (product search, policies, etc). Off by default since it adds a network
+            call to every message.
+        organization:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization this chatbot belongs to
+        knowledge_base:
+          type: string
+          format: uuid
+          nullable: true
+        llm_model:
+          type: string
+          format: uuid
+          nullable: true
+        llm_api_key:
+          type: string
+          format: uuid
+          nullable: true
+    PatchedContactCreateUpdateRequest:
+      type: object
+      properties:
+        first_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        last_name:
+          type: string
+          nullable: true
+          maxLength: 255
+        phone_number:
+          type: string
+          minLength: 1
+          description: The primary unique identifier for a contact within an organization
+          maxLength: 50
+        email:
+          type: string
+          format: email
+          nullable: true
+          description: The contact's email address.
+          maxLength: 254
+        tags:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          description: List of tag names to associate with the contact
+        custom_fields:
+          description: Custom field values as key-value pairs
+        source:
+          enum:
+          - CSV
+          - META_ADS
+          - GOOGLE_ADS
+          - ZOHO_CRM
+          - LINKEDIN_ADS
+          - GOOGLE_SHEET
+          - WEB_CALL
+          - PHONE_CALL
+          - WHATSAPP
+          - WORKFLOW_WEBHOOK
+          - VOICE_CALL
+          - MANUAL
+          - MCP
+          - ''
+          - null
+          type: string
+          x-spec-enum-id: 607e3f23a0676ebf
+          nullable: true
+          description: |-
+            Source from which the contact was created
+
+            * `CSV` - CSV
+            * `META_ADS` - Meta Ads
+            * `GOOGLE_ADS` - Google Ads
+            * `ZOHO_CRM` - Zoho CRM
+            * `LINKEDIN_ADS` - LinkedIn Ads
+            * `GOOGLE_SHEET` - Google Sheet
+            * `WEB_CALL` - Web Call
+            * `PHONE_CALL` - Phone Call
+            * `WHATSAPP` - WhatsApp
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `VOICE_CALL` - Voice Call
+            * `MANUAL` - Manual
+            * `MCP` - MCP
+        assignee:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization member responsible for this contact
+    PatchedCustomFieldRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: The field's display name (e.g., 'Company Size')
+          maxLength: 255
+        type:
+          enum:
+          - text
+          - number
+          - date
+          - boolean
+          - single_select
+          - multi_select
+          type: string
+          x-spec-enum-id: b3ca1db317e0c214
+          description: |-
+            Field data type
+
+            * `text` - Text
+            * `number` - Number
+            * `date` - Date
+            * `boolean` - Boolean
+            * `single_select` - Single Select
+            * `multi_select` - Multi Select
+        options:
+          nullable: true
+          description: Stores an array of possible values for single_select and multi_select
+            types
+    PatchedLeadRequest:
+      type: object
+      properties:
+        phone_number:
+          type: string
+          minLength: 1
+          maxLength: 20
+        status:
+          enum:
+          - Contacted
+          - Not Contacted
+          - Replied
+          - Failed
+          - Paused
+          type: string
+          description: |-
+            * `Contacted` - Contacted
+            * `Not Contacted` - Not Contacted
+            * `Replied` - Replied
+            * `Failed` - Failed
+            * `Paused` - Paused
+          x-spec-enum-id: 877c074b154f42e5
+        lead_status:
+          enum:
+          - Warm
+          - Hot
+          - Cold
+          - Unknown
+          - ''
+          - null
+          type: string
+          description: |-
+            * `Warm` - Warm
+            * `Hot` - Hot
+            * `Cold` - Cold
+            * `Unknown` - Unknown
+          x-spec-enum-id: 36c6a7a406fae702
+          nullable: true
+        lead_status_params: {}
+        source:
+          enum:
+          - CSV
+          - ZOHO
+          - META_LEADGEN_AD
+          - GOOGLE_AD
+          - LINKEDIN_AD
+          - GOOGLE_SHEET
+          - CONTACT
+          - WORKFLOW_WEBHOOK
+          - INBOUND_CALL
+          - WHATSAPP_CONVERSATION_END
+          type: string
+          description: |-
+            * `CSV` - CSV
+            * `ZOHO` - ZOHO
+            * `META_LEADGEN_AD` - META_LEADGEN_AD
+            * `GOOGLE_AD` - GOOGLE_AD
+            * `LINKEDIN_AD` - LINKEDIN_AD
+            * `GOOGLE_SHEET` - Google Sheets
+            * `CONTACT` - Contact
+            * `WORKFLOW_WEBHOOK` - Inbound Webhook
+            * `INBOUND_CALL` - Inbound Call
+            * `WHATSAPP_CONVERSATION_END` - WhatsApp Conversation End
+          x-spec-enum-id: 54d15a6d2b556055
+        name:
+          type: string
+          nullable: true
+          maxLength: 100
+        extra_info: {}
+        last_contacted:
+          type: string
+          format: date-time
+          nullable: true
+        campaign:
+          type: string
+          format: uuid
+          nullable: true
+        workflow_status:
+          enum:
+          - not_started
+          - running
+          - completed
+          - failed
+          - cancelled
+          - terminated
+          - timed_out
+          - ''
+          type: string
+          x-spec-enum-id: 6c8aeeeda69681ac
+          description: |-
+            Temporal execution status of this lead's workflow builder run, pushed by the workflow itself so list views don't need to query Temporal.
+
+            * `not_started` - Not Started
+            * `running` - Running
+            * `completed` - Completed
+            * `failed` - Failed
+            * `cancelled` - Cancelled
+            * `terminated` - Terminated
+            * `timed_out` - Timed Out
+    PatchedTagRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: The tag's display name
+          maxLength: 255
+    PatchedVoicebotSerializerNoneLoggedinUserRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+    PhoneCall:
+      type: object
+      properties:
+        room_name:
+          type: string
+          maxLength: 500
+        amount:
+          type: string
+          readOnly: true
+        recording:
+          type: string
+          readOnly: true
+        campaign:
+          type: string
+          readOnly: true
+        whatsapp_status:
+          type: string
+          readOnly: true
+        agent_name:
+          type: string
+          readOnly: true
+        is_active:
+          type: boolean
+          title: Active
+        is_deleted:
+          type: boolean
+          title: Deleted
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        to_phone_number:
+          type: string
+          nullable: true
+          maxLength: 100
+        from_phone_number:
+          type: string
+          nullable: true
+          maxLength: 100
+        end_user_number:
+          type: string
+          nullable: true
+          maxLength: 100
+        did_number:
+          type: string
+          nullable: true
+          maxLength: 100
+        call_start_time:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+          nullable: true
+        call_end_time:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+          nullable: true
+        forward_fc_start_time:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+          nullable: true
+        forward_fc_end_time:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+          nullable: true
+        call_origin:
+          enum:
+          - inbound
+          - outbound
+          type: string
+          description: |-
+            * `inbound` - inbound
+            * `outbound` - outbound
+          x-spec-enum-id: a4b02dee00694c27
+        call_pickup_time:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+          nullable: true
+        call_end_status:
+          enum:
+          - started
+          - failed
+          - cut mid ring
+          - no answer
+          - voicemail
+          - answered but did not speak
+          - completed
+          type: string
+          description: |-
+            * `started` - started
+            * `failed` - Failed
+            * `cut mid ring` - Call Cut
+            * `no answer` - Missed Call
+            * `voicemail` - Voicemail
+            * `answered but did not speak` - Picked but unanswered
+            * `completed` - Success
+          x-spec-enum-id: d8e7b3475d2cc9a0
+        call_transcript:
+          nullable: true
+        call_transcript_timed:
+          nullable: true
+        token_used:
+          nullable: true
+        tool_used:
+          nullable: true
+        llm_used:
+          type: string
+          nullable: true
+          maxLength: 100
+        stt_used:
+          type: string
+          nullable: true
+          maxLength: 100
+        tts_used:
+          type: string
+          nullable: true
+          maxLength: 100
+        realtime_used:
+          type: string
+          nullable: true
+          maxLength: 100
+        eou_latencies:
+          nullable: true
+        llm_latencies:
+          nullable: true
+        tts_latencies:
+          nullable: true
+        turn_latencies:
+          nullable: true
+        realtime_latencies:
+          nullable: true
+        average_latency:
+          type: number
+          format: double
+          nullable: true
+        geographical_data:
+          nullable: true
+        user_intent:
+          nullable: true
+        sentiment:
+          nullable: true
+        is_analysed:
+          type: boolean
+        additional_call_params:
+          nullable: true
+        log_s3_path:
+          type: string
+          nullable: true
+          maxLength: 1000
+        transferred_to_human:
+          type: boolean
+        voicebot:
+          type: string
+          format: uuid
+          nullable: true
+        lead:
+          type: string
+          format: uuid
+          nullable: true
+        transaction:
+          type: integer
+          nullable: true
+        human_assignment:
+          type: integer
+          nullable: true
+          description: Staff member this call is assigned to
+      required:
+      - agent_name
+      - amount
+      - campaign
+      - created_at
+      - recording
+      - room_name
+      - updated_at
+      - whatsapp_status
+    RAGPipeline:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        reply_structuring_prompt:
+          enum:
+          - system_prompt_for_reply_without_additional_replies
+          - system_prompt_for_reply_with_only_URL_reference
+          - system_prompt_for_reply_with_additional_replies
+          - system_prompt_for_reply_with_citations
+          - ''
+          - null
+          type: string
+          description: |-
+            * `system_prompt_for_reply_without_additional_replies` - without_additional_replies
+            * `system_prompt_for_reply_with_only_URL_reference` - with_only_URL_reference
+            * `system_prompt_for_reply_with_additional_replies` - with_additional_replies
+            * `system_prompt_for_reply_with_citations` - with_citations
+          x-spec-enum-id: 1b7bdc7b68724f82
+          nullable: true
+      required:
+      - id
+    RAGPipelineRequest:
+      type: object
+      properties:
+        reply_structuring_prompt:
+          enum:
+          - system_prompt_for_reply_without_additional_replies
+          - system_prompt_for_reply_with_only_URL_reference
+          - system_prompt_for_reply_with_additional_replies
+          - system_prompt_for_reply_with_citations
+          - ''
+          - null
+          type: string
+          description: |-
+            * `system_prompt_for_reply_without_additional_replies` - without_additional_replies
+            * `system_prompt_for_reply_with_only_URL_reference` - with_only_URL_reference
+            * `system_prompt_for_reply_with_additional_replies` - with_additional_replies
+            * `system_prompt_for_reply_with_citations` - with_citations
+          x-spec-enum-id: 1b7bdc7b68724f82
+          nullable: true
+    ResumeCampaignResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        data:
+          $ref: '#/components/schemas/Campaign'
+        task_id:
+          type: string
+          nullable: true
+      required:
+      - data
+      - status
+      - task_id
+    STTLanguage:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        language_name:
+          type: string
+          nullable: true
+          maxLength: 255
+      required:
+      - id
+    STTLanguageModel:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        model:
+          $ref: '#/components/schemas/STTModelSerializerForSTTLanguage'
+        language:
+          $ref: '#/components/schemas/STTLanguage'
+        language_code:
+          type: string
+          nullable: true
+          maxLength: 50
+        is_api_key_required:
+          type: string
+          readOnly: true
+      required:
+      - id
+      - is_api_key_required
+      - language
+      - model
+    STTLanguageModelRequest:
+      type: object
+      properties:
+        model:
+          $ref: '#/components/schemas/STTModelSerializerForSTTLanguageRequest'
+        language:
+          $ref: '#/components/schemas/STTLanguageRequest'
+        language_code:
+          type: string
+          nullable: true
+          maxLength: 50
+      required:
+      - language
+      - model
+    STTLanguageRequest:
+      type: object
+      properties:
+        language_name:
+          type: string
+          nullable: true
+          maxLength: 255
+    STTModelSerializerForSTTLanguage:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        provider:
+          enum:
+          - deepgram
+          - openai
+          - google
+          - groq
+          - sarvam
+          - assemblyai
+          - speechmatics
+          type: string
+          description: |-
+            * `deepgram` - Deepgram
+            * `openai` - OpenAI
+            * `google` - Google
+            * `groq` - Groq
+            * `sarvam` - Sarvam
+            * `assemblyai` - AssemblyAI
+            * `speechmatics` - Speechmatics
+          x-spec-enum-id: e71abe5602ee99cc
+        model:
+          type: string
+          nullable: true
+          maxLength: 255
+        display_name:
+          type: string
+          nullable: true
+          maxLength: 255
+      required:
+      - id
+      - provider
+    STTModelSerializerForSTTLanguageRequest:
+      type: object
+      properties:
+        provider:
+          enum:
+          - deepgram
+          - openai
+          - google
+          - groq
+          - sarvam
+          - assemblyai
+          - speechmatics
+          type: string
+          description: |-
+            * `deepgram` - Deepgram
+            * `openai` - OpenAI
+            * `google` - Google
+            * `groq` - Groq
+            * `sarvam` - Sarvam
+            * `assemblyai` - AssemblyAI
+            * `speechmatics` - Speechmatics
+          x-spec-enum-id: e71abe5602ee99cc
+        model:
+          type: string
+          nullable: true
+          maxLength: 255
+        display_name:
+          type: string
+          nullable: true
+          maxLength: 255
+      required:
+      - provider
+    SaveContactFiltersResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        total_filter_blocks:
+          type: integer
+        total_excludes:
+          type: integer
+        selected_count:
+          type: integer
+        contact_filter_params: {}
+      required:
+      - contact_filter_params
+      - message
+      - selected_count
+      - total_excludes
+      - total_filter_blocks
+    SendBirthdayWhatsappRequestRequest:
+      type: object
+      properties:
+        campaign_id:
+          type: string
+          format: uuid
+      required:
+      - campaign_id
+    SendBirthdayWhatsappResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        count:
+          type: integer
+        leads_created:
+          type: integer
+      required:
+      - count
+      - leads_created
+      - status
+    SpeechConfiguration:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        max_output_tokens:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        temperature:
+          type: number
+          format: double
+        min_interruption_duration:
+          type: number
+          format: double
+        interrupt_min_words:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        min_endpointing_delay:
+          type: number
+          format: double
+        max_endpointing_delay:
+          type: number
+          format: double
+        silence_timeout_seconds:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        max_duration_seconds:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        max_duration_message:
+          type: string
+          nullable: true
+        on_punctuation_enabled:
+          type: boolean
+        on_punctuation_delay:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        silence_prompt_delay_seconds:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        silence_prompt_message:
+          type: string
+          nullable: true
+        user_away_timeout:
+          type: number
+          format: double
+          minimum: 1.0
+          nullable: true
+        voicebot:
+          type: string
+          format: uuid
+      required:
+      - created_at
+      - id
+      - updated_at
+      - voicebot
+    SpeechConfigurationRequest:
+      type: object
+      properties:
+        max_output_tokens:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        temperature:
+          type: number
+          format: double
+        min_interruption_duration:
+          type: number
+          format: double
+        interrupt_min_words:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        min_endpointing_delay:
+          type: number
+          format: double
+        max_endpointing_delay:
+          type: number
+          format: double
+        silence_timeout_seconds:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        max_duration_seconds:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        max_duration_message:
+          type: string
+          nullable: true
+        on_punctuation_enabled:
+          type: boolean
+        on_punctuation_delay:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        silence_prompt_delay_seconds:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        silence_prompt_message:
+          type: string
+          nullable: true
+        user_away_timeout:
+          type: number
+          format: double
+          minimum: 1.0
+          nullable: true
+        voicebot:
+          type: string
+          format: uuid
+      required:
+      - voicebot
+    StartCampaignResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        data:
+          $ref: '#/components/schemas/Campaign'
+        contacts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Lead'
+        task_id:
+          type: string
+          nullable: true
+      required:
+      - contacts
+      - data
+      - status
+      - task_id
+    StopCampaignResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        data:
+          $ref: '#/components/schemas/Campaign'
+      required:
+      - data
+      - status
+    Tag:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        name:
+          type: string
+          description: The tag's display name
+          maxLength: 255
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - created_at
+      - id
+      - name
+      - updated_at
+    TagRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: The tag's display name
+          maxLength: 255
+      required:
+      - name
+    TokenObtainPair:
+      type: object
+      properties:
+        access:
+          type: string
+          readOnly: true
+        refresh:
+          type: string
+          readOnly: true
+      required:
+      - access
+      - refresh
+    TokenObtainPairRequest:
+      type: object
+      properties:
+        username:
+          type: string
+          writeOnly: true
+          minLength: 1
+        password:
+          type: string
+          writeOnly: true
+          minLength: 1
+      required:
+      - password
+      - username
+    User:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        username:
+          type: string
+          description: Required. 150 characters or fewer. Letters, digits and @/./+/-/_
+            only.
+          pattern: ^[\w.@+-]+$
+          maxLength: 150
+        first_name:
+          type: string
+          maxLength: 150
+        last_name:
+          type: string
+          maxLength: 150
+        email:
+          type: string
+          format: email
+          title: Email address
+          maxLength: 254
+        detail:
+          $ref: '#/components/schemas/UserDetail'
+      required:
+      - detail
+      - id
+      - username
+    UserDetail:
+      type: object
+      properties:
+        user_id:
+          type: integer
+          nullable: true
+        industry:
+          type: string
+          nullable: true
+          maxLength: 100
+        website:
+          type: string
+          nullable: true
+          maxLength: 200
+        subscribed_newsletter:
+          type: boolean
+          nullable: true
+        phone_number:
+          type: string
+          nullable: true
+          maxLength: 20
+        phone_verified:
+          type: boolean
+          nullable: true
+        onboarding_status:
+          type: boolean
+        referral_code:
+          type: string
+          nullable: true
+          maxLength: 6
+        show_referral:
+          type: boolean
+        currency:
+          type: string
+          nullable: true
+          maxLength: 3
+    Voicebot:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        tts_elevenlabs:
+          type: string
+          readOnly: true
+        tts_openai:
+          type: string
+          readOnly: true
+        tts_google:
+          type: string
+          readOnly: true
+        tts_groq:
+          type: string
+          readOnly: true
+        tts_cartesia:
+          type: string
+          readOnly: true
+        tts_sarvam:
+          type: string
+          readOnly: true
+        tts_aws:
+          type: string
+          readOnly: true
+        tts_speechmatics:
+          type: string
+          readOnly: true
+        realtime_details:
+          type: string
+          readOnly: true
+        stt_language_model:
+          allOf:
+          - $ref: '#/components/schemas/STTLanguageModel'
+          readOnly: true
+        tts_pronunciations: {}
+        versions:
+          type: string
+          readOnly: true
+        knowledge_base_ids:
+          type: string
+          readOnly: true
+        cliniko:
+          type: string
+          readOnly: true
+        platform_prompt_options:
+          type: string
+          readOnly: true
+        candidate_labels:
+          nullable: true
+        test_variables:
+          nullable: true
+        prompt:
+          type: string
+          nullable: true
+        name:
+          type: string
+          maxLength: 100
+        welcome_message_use_prompt:
+          type: boolean
+        first_message_choice:
+          enum:
+          - user
+          - bot
+          type: string
+          description: |-
+            * `user` - user
+            * `bot` - bot
+          x-spec-enum-id: 4f98ccf78d50ae62
+        use_realtime:
+          type: boolean
+        user_language:
+          type: string
+          maxLength: 50
+        language_switch_mode:
+          type: string
+          maxLength: 50
+        platform_prompts: {}
+        sound:
+          enum:
+          - OFFICE_AMBIENCE
+          - KEYBOARD_TYPING
+          - KEYBOARD_TYPING2
+          - ''
+          - null
+          type: string
+          description: |-
+            * `OFFICE_AMBIENCE` - OFFICE_AMBIENCE
+            * `KEYBOARD_TYPING` - KEYBOARD_TYPING
+            * `KEYBOARD_TYPING2` - KEYBOARD_TYPING2
+          x-spec-enum-id: 049aafe6319ce4f1
+          nullable: true
+        volume:
+          type: string
+          nullable: true
+          maxLength: 50
+        webhook_url:
+          type: string
+          nullable: true
+          maxLength: 255
+        keywords:
+          type: string
+          nullable: true
+          description: Comma separated keywords for STT
+        recording_enabled:
+          type: boolean
+        recharge_correction_mapping:
+          nullable: true
+        function_calls_count:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        error:
+          type: string
+          nullable: true
+        organization:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization this voicebot belongs to
+        stt:
+          type: string
+          format: uuid
+          nullable: true
+        stt_api_key:
+          type: string
+          format: uuid
+          nullable: true
+        tts:
+          type: string
+          format: uuid
+          nullable: true
+        llm:
+          type: string
+          format: uuid
+          nullable: true
+        llm_api_key:
+          type: string
+          format: uuid
+          nullable: true
+        realtime:
+          type: string
+          format: uuid
+          nullable: true
+        realtime_api_key:
+          type: string
+          format: uuid
+          nullable: true
+        knowledge_base:
+          type: string
+          format: uuid
+          nullable: true
+      required:
+      - cliniko
+      - id
+      - knowledge_base_ids
+      - platform_prompt_options
+      - realtime_details
+      - stt_language_model
+      - tts_aws
+      - tts_cartesia
+      - tts_elevenlabs
+      - tts_google
+      - tts_groq
+      - tts_openai
+      - tts_sarvam
+      - tts_speechmatics
+      - versions
+    VoicebotFunctions:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        name:
+          type: string
+          maxLength: 100
+        functions:
+          type: string
+          readOnly: true
+      required:
+      - functions
+      - id
+    VoicebotInstantiate:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        is_active:
+          type: boolean
+          title: Active
+        is_deleted:
+          type: boolean
+          title: Deleted
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        candidate_labels:
+          nullable: true
+        test_variables:
+          nullable: true
+        prompt:
+          type: string
+          nullable: true
+        name:
+          type: string
+          maxLength: 100
+        instructions:
+          type: string
+          nullable: true
+        initial_message:
+          type: string
+          nullable: true
+        welcome_message_use_prompt:
+          type: boolean
+        first_message_choice:
+          enum:
+          - user
+          - bot
+          type: string
+          description: |-
+            * `user` - user
+            * `bot` - bot
+          x-spec-enum-id: 4f98ccf78d50ae62
+        use_realtime:
+          type: boolean
+        user_language:
+          type: string
+          maxLength: 50
+        language_switch_mode:
+          type: string
+          maxLength: 50
+        platform_prompts: {}
+        sound:
+          enum:
+          - OFFICE_AMBIENCE
+          - KEYBOARD_TYPING
+          - KEYBOARD_TYPING2
+          - ''
+          - null
+          type: string
+          description: |-
+            * `OFFICE_AMBIENCE` - OFFICE_AMBIENCE
+            * `KEYBOARD_TYPING` - KEYBOARD_TYPING
+            * `KEYBOARD_TYPING2` - KEYBOARD_TYPING2
+          x-spec-enum-id: 049aafe6319ce4f1
+          nullable: true
+        volume:
+          type: string
+          nullable: true
+          maxLength: 50
+        webhook_url:
+          type: string
+          nullable: true
+          maxLength: 255
+        keywords:
+          type: string
+          nullable: true
+          description: Comma separated keywords for STT
+        recording_enabled:
+          type: boolean
+        recharge_correction_mapping:
+          nullable: true
+        function_calls_count:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        error:
+          type: string
+          nullable: true
+        tts_pronunciations:
+          nullable: true
+          description: 'Custom pronunciation rules for TTS, e.g. {''API'': ''A P I''}'
+        user_id:
+          type: integer
+          nullable: true
+        organization:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization this voicebot belongs to
+        stt:
+          type: string
+          format: uuid
+          nullable: true
+        stt_language_model:
+          type: string
+          format: uuid
+          nullable: true
+        stt_api_key:
+          type: string
+          format: uuid
+          nullable: true
+        tts:
+          type: string
+          format: uuid
+          nullable: true
+        llm:
+          type: string
+          format: uuid
+          nullable: true
+        llm_api_key:
+          type: string
+          format: uuid
+          nullable: true
+        realtime:
+          type: string
+          format: uuid
+          nullable: true
+        realtime_api_key:
+          type: string
+          format: uuid
+          nullable: true
+        knowledge_base:
+          type: string
+          format: uuid
+          nullable: true
+      required:
+      - created_at
+      - id
+      - updated_at
+    VoicebotList:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        name:
+          type: string
+          maxLength: 100
+      required:
+      - id
+    VoicebotRequest:
+      type: object
+      properties:
+        tts_pronunciations: {}
+        candidate_labels:
+          nullable: true
+        test_variables:
+          nullable: true
+        prompt:
+          type: string
+          nullable: true
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        welcome_message_use_prompt:
+          type: boolean
+        first_message_choice:
+          enum:
+          - user
+          - bot
+          type: string
+          description: |-
+            * `user` - user
+            * `bot` - bot
+          x-spec-enum-id: 4f98ccf78d50ae62
+        use_realtime:
+          type: boolean
+        user_language:
+          type: string
+          minLength: 1
+          maxLength: 50
+        language_switch_mode:
+          type: string
+          maxLength: 50
+        platform_prompts: {}
+        sound:
+          enum:
+          - OFFICE_AMBIENCE
+          - KEYBOARD_TYPING
+          - KEYBOARD_TYPING2
+          - ''
+          - null
+          type: string
+          description: |-
+            * `OFFICE_AMBIENCE` - OFFICE_AMBIENCE
+            * `KEYBOARD_TYPING` - KEYBOARD_TYPING
+            * `KEYBOARD_TYPING2` - KEYBOARD_TYPING2
+          x-spec-enum-id: 049aafe6319ce4f1
+          nullable: true
+        volume:
+          type: string
+          nullable: true
+          maxLength: 50
+        webhook_url:
+          type: string
+          nullable: true
+          maxLength: 255
+        keywords:
+          type: string
+          nullable: true
+          description: Comma separated keywords for STT
+        recording_enabled:
+          type: boolean
+        recharge_correction_mapping:
+          nullable: true
+        function_calls_count:
+          type: integer
+          maximum: 2147483647
+          minimum: -2147483648
+        error:
+          type: string
+          nullable: true
+        organization:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization this voicebot belongs to
+        stt:
+          type: string
+          format: uuid
+          nullable: true
+        stt_api_key:
+          type: string
+          format: uuid
+          nullable: true
+        tts:
+          type: string
+          format: uuid
+          nullable: true
+        llm:
+          type: string
+          format: uuid
+          nullable: true
+        llm_api_key:
+          type: string
+          format: uuid
+          nullable: true
+        realtime:
+          type: string
+          format: uuid
+          nullable: true
+        realtime_api_key:
+          type: string
+          format: uuid
+          nullable: true
+        knowledge_base:
+          type: string
+          format: uuid
+          nullable: true
+    VoicebotSerializerNoneLoggedinUser:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        name:
+          type: string
+          maxLength: 100
+      required:
+      - id
+    VoicebotSerializerNoneLoggedinUserRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+    VoicebotTemplate:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        name:
+          type: string
+          maxLength: 100
+        description:
+          type: string
+          nullable: true
+        preview_image:
+          type: string
+          format: uri
+          nullable: true
+        voicebot:
+          type: string
+          format: uuid
+          nullable: true
+          description: The single root voicebot this template creates. Any agent this
+            voicebot hands calls off to (its Agent Handoff functions) is created alongside
+            it automatically — see AgentHandoffFunction.
+        voicebots:
+          type: string
+          readOnly: true
+        required_integrations:
+          type: string
+          readOnly: true
+        categories:
+          enum:
+          - healthcare
+          - education
+          - finance
+          - ecommerce
+          - real_estate
+          - travel
+          - hospitality
+          - other
+          type: string
+          x-spec-enum-id: 68fd22b900c79c6a
+          description: |-
+            Category of the template
+
+            * `healthcare` - Healthcare
+            * `education` - Education
+            * `finance` - Finance
+            * `ecommerce` - E-commerce
+            * `real_estate` - Real Estate
+            * `travel` - Travel
+            * `hospitality` - Hospitality
+            * `other` - Other
+        is_active:
+          type: boolean
+          title: Active
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        slug_title:
+          type: string
+          nullable: true
+          description: Unique slug for the template, used in URLs
+          maxLength: 100
+        seo_config:
+          description: 'SEO configuration for the template, e.g., {''title'': ''...'',
+            ''description'': ''...''}'
+        short_description:
+          type: string
+          nullable: true
+          description: Short Description in 1000 characters or less
+          maxLength: 1024
+      required:
+      - created_at
+      - id
+      - name
+      - required_integrations
+      - updated_at
+      - voicebots
+    VoicebotVersion:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        instructions:
+          type: string
+          nullable: true
+        initial_message:
+          type: string
+          nullable: true
+        is_active_version:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - created_at
+      - id
+    Whatsapp:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        uuid:
+          type: string
+          format: uuid
+          nullable: true
+        whatsapp_number:
+          type: string
+          nullable: true
+          maxLength: 100
+        code:
+          type: string
+          nullable: true
+          maxLength: 1000
+        whatsapp_webhook_token:
+          type: string
+          nullable: true
+          maxLength: 100
+        whatsapp_phone_no_id:
+          type: string
+          nullable: true
+          maxLength: 100
+        whatsapp_account_id:
+          type: string
+          nullable: true
+          maxLength: 100
+        whatsapp_access_token:
+          type: string
+          nullable: true
+        is_freshchat:
+          type: boolean
+        freshchat_api_token:
+          type: string
+          nullable: true
+          description: Freshchat API token of this client's Freshchat account
+        freshchat_agent_id:
+          type: string
+          nullable: true
+          description: Freshchat agent ID the bot sends replies as
+          maxLength: 255
+        freshchat_base_url:
+          type: string
+          nullable: true
+          description: Freshchat API base URL, e.g. https://api.in.freshchat.com for
+            India accounts
+          maxLength: 255
+        freshchat_group_id:
+          type: string
+          nullable: true
+          description: Freshchat group that conversations are handed to when the AI
+            assigns to a human
+          maxLength: 255
+        freshchat_channel_id:
+          type: string
+          nullable: true
+          description: Freshchat channel ID of this WhatsApp number. Freshchat messages
+            from any other channel are discarded
+          maxLength: 255
+        additional_data:
+          nullable: true
+        is_coexistence:
+          type: boolean
+          description: True if onboarded via WhatsApp Coexistence (number stays live
+            on the Business App)
+        is_switch_allowed:
+          type: boolean
+          nullable: true
+        is_contact_sale_enabled:
+          type: boolean
+          nullable: true
+        manual_reply_enabled:
+          type: boolean
+          description: Enable manual reply for this WhatsApp number
+        status:
+          enum:
+          - active
+          - disconnected
+          type: string
+          x-spec-enum-id: 2e8d0252ea733f96
+          description: |-
+            active = currently connected to this org; disconnected = removed/transferred out
+
+            * `active` - Active
+            * `disconnected` - Disconnected
+        connected_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When this number was connected to this organization. Null on
+            legacy rows created before this field existed.
+        disconnected_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When this number was disconnected from this organization (null
+            while active)
+        max_conversation_time_minutes:
+          type: integer
+          maximum: 1440
+          minimum: 1
+          description: Minutes of inactivity after which the closer job closes an
+            open conversation on this number (1 minute to 24 hours). Changing this
+            only affects conversations that start after the change.
+        user:
+          type: integer
+          nullable: true
+        organization:
+          type: string
+          format: uuid
+          nullable: true
+          description: Organization this WhatsApp integration belongs to
+        chatbot:
+          type: string
+          format: uuid
+          nullable: true
+        whatsapp_agent:
+          type: string
+          format: uuid
+          nullable: true
+          description: WhatsApp agent this number is linked to
+      required:
+      - id
+    WhatsappStatusMessage:
+      type: object
+      properties:
+        delivery_status:
+          enum:
+          - delivery_failed
+          - sent
+          - delivered
+          - read
+          - replied
+          - ''
+          - null
+          type: string
+          x-spec-enum-id: 197fdd05a669fdf5
+          nullable: true
+          description: |-
+            WhatsApp message delivery status
+
+            * `delivery_failed` - Delivery Failed
+            * `sent` - Sent
+            * `delivered` - Delivered
+            * `read` - Read
+            * `replied` - Replied
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        error_message:
+          type: string
+          nullable: true
+          description: WhatsApp API error message if sending failed
+      required:
+      - created_at
+    WorkflowTemplate:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        name:
+          type: string
+          maxLength: 255
+        description:
+          type: string
+          nullable: true
+        organization:
+          type: string
+          format: uuid
+          readOnly: true
+          nullable: true
+        source_campaign:
+          type: string
+          format: uuid
+          nullable: true
+          description: Campaign built in the workflow builder whose workflow this
+            template mirrors live.
+        workflow_data:
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - created_at
+      - id
+      - name
+      - organization
+      - updated_at
+      - workflow_data
+  securitySchemes:
+    ApiKey:
+      type: apiKey
+      in: header
+      name: Authorization
