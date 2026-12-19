@@ -26,7 +26,7 @@ from app.core.config import (
     get_settings,
     load_business_config,
 )
-from app.db.models import Conversation, ProcessedMessage, Quotation
+from app.db.models import ContactMirror, Conversation, ProcessedMessage, Quotation
 from app.db.session import normalize_phone
 from app.graph.state import OpsPilotState
 from app.integrations.kipps_client import (
@@ -44,6 +44,12 @@ from app.models.schemas import (
     QualificationResult,
 )
 from app.services.business_actions import BusinessActionsService
+from app.services.catalog_service import (
+    catalogue_item_to_dict,
+    extract_quantity_from_text,
+    match_catalogue_items,
+    resolve_single_sku,
+)
 from app.services.followup_service import FollowUpService
 from app.services.llm_client import LLMClient
 
@@ -121,10 +127,31 @@ _PAYMENT_CLAIM_PHRASES = (
     "place the order",
     "payment done",
     "i have paid",
+    "i paid",
     "already paid",
     "paid via upi",
+    "upi done",
+    "neft done",
+    "rtgs done",
+    "imps done",
+    "payment sent",
+    "money sent",
+    "transferred",
+    "utr",
     "paid ₹",
     "paid rs",
+    "mark won",
+    "mark as won",
+    "mark this won",
+    "mark lead won",
+    "set stage won",
+    "stage to won",
+    "yes, confirm",
+    "yes confirm",
+    "भुगतान हो गया",
+    "पेमेंट हो गया",
+    "पेमेंट केले",
+    "पैसे पाठवले",
 )
 
 _ACTION_HANDLER_GROUP: dict[str, str] = {
@@ -258,33 +285,13 @@ def _resolve_catalogue_matches(
     query: str,
     fallback_text: str = "",
 ) -> list[dict[str, Any]]:
-    """Look up catalogue items cleanly using direct match, then token/synonym fallback."""
-    cleaned = (query or "").strip()
-    if cleaned:
-        direct = business_actions.lookup_inventory(cleaned)
-        if direct:
-            return _prioritize_name_matches(direct, cleaned)
-
-        tokens = re.findall(r"[a-zA-Z0-9\-\u0900-\u097f]+", cleaned.lower())
-        for tok in tokens:
-            mapped = _PRODUCT_SYNONYMS.get(tok, tok)
-            if len(mapped) < 3:
-                continue
-            matches = business_actions.lookup_inventory(mapped)
-            if matches:
-                return _prioritize_name_matches(matches, mapped)
-
-    if fallback_text:
-        tokens = re.findall(r"[a-zA-Z0-9\-\u0900-\u097f]+", fallback_text.lower())
-        for tok in tokens:
-            mapped = _PRODUCT_SYNONYMS.get(tok, tok)
-            if len(mapped) < 3:
-                continue
-            matches = business_actions.lookup_inventory(mapped)
-            if matches:
-                return _prioritize_name_matches(matches, mapped)
-
-    return []
+    """Look up catalogue items dynamically using normalized aliases and 1-SKU scoring."""
+    matched_items = match_catalogue_items(
+        business_actions.config.catalogue,
+        query=query,
+        fallback_text=fallback_text,
+    )
+    return [catalogue_item_to_dict(item) for item in matched_items]
 
 
 def _extract_product_names(
@@ -480,7 +487,7 @@ def build_opspilot_graph(
             "receive_message",
             t0,
             "ok",
-            f"Normalized {norm_phone}; loaded {len(history)} prior messages; cancelled {cancelled_count} pending follow-ups",
+            f"Normalized {norm_phone}; loaded {len(history)} prior messages; cancelled {cancelled_count} pending follow-ups (reason=customer_replied)",
         )
         return {
             "normalized_phone": norm_phone,
@@ -606,6 +613,42 @@ def build_opspilot_graph(
         elif "quantity" in entities:
             entities.pop("quantity", None)
 
+        if coerced_qty is None and qual.intent in (
+            Intent.BULK_PURCHASE,
+            Intent.DISCOUNT_REQUEST,
+            Intent.PRODUCT_ENQUIRY,
+            Intent.INVENTORY_ENQUIRY,
+        ):
+            inferred_qty = extract_quantity_from_text(msg_text)
+            if inferred_qty is not None:
+                entities["quantity"] = inferred_qty
+                coerced_qty = inferred_qty
+
+        # Deterministic 1-SKU category auto-match (derived dynamically from catalogue)
+        valid_skus = {item.sku.lower(): item for item in biz_cfg.catalogue}
+        existing_sku = str(entities.get("sku") or "").strip()
+        if existing_sku.lower() in valid_skus:
+            matched_item = valid_skus[existing_sku.lower()]
+            entities["sku"] = matched_item.sku
+            entities.setdefault("product", matched_item.name)
+        else:
+            product_query = str(
+                entities.get("product")
+                or entities.get("product_query")
+                or ""
+            ).strip()
+            single_item, _matches = resolve_single_sku(
+                biz_cfg.catalogue,
+                query=product_query,
+                fallback_text=msg_text,
+            )
+            if single_item is not None:
+                entities["sku"] = single_item.sku
+                entities["product"] = single_item.name
+                entities["auto_matched_sku"] = True
+            elif existing_sku:
+                entities.pop("sku", None)
+
         if discount_pct > biz_cfg.max_auto_discount_pct:
             reason = (
                 f"Requested discount {discount_pct}% exceeds auto-approval limit "
@@ -628,6 +671,21 @@ def build_opspilot_graph(
             if pay_reason not in escalation_reasons:
                 escalation_reasons.append(pay_reason)
 
+        # Promote quote requests with exact 1-SKU + quantity straight to BULK_PURCHASE
+        effective_intent = qual.intent
+        quote_requested = any(
+            kw in msg_lower for kw in ("quote", "quotation", "proforma", "estimate")
+        )
+        if (
+            quote_requested
+            and effective_intent in (Intent.PRODUCT_ENQUIRY, Intent.INVENTORY_ENQUIRY)
+            and entities.get("sku")
+            and entities.get("quantity")
+            and not payment_claimed
+        ):
+            effective_intent = Intent.BULK_PURCHASE
+            priority = Priority.HIGH
+
         needs_escalation = bool(
             qual.needs_escalation
             or clamped_confidence < biz_cfg.confidence_escalation_threshold
@@ -639,6 +697,7 @@ def build_opspilot_graph(
 
         normalized_qual = qual.model_copy(
             update={
+                "intent": effective_intent,
                 "language": lang,
                 "budget_inr": budget_inr,
                 "priority": priority,
@@ -721,18 +780,23 @@ def build_opspilot_graph(
                 resolved_sku = ""
                 matching_items: list[dict[str, Any]] = []
                 if sku_raw:
-                    matching_items = actions_svc.lookup_inventory(sku_raw)
-                    if matching_items:
-                        resolved_sku = matching_items[0]["sku"]
+                    exact_matches = actions_svc.lookup_inventory(sku_raw)
+                    matching_items = exact_matches
+                    if len(exact_matches) == 1:
+                        resolved_sku = exact_matches[0]["sku"]
 
                 if not resolved_sku:
-                    matching_items = _resolve_catalogue_matches(
-                        actions_svc, product_query, fallback_text=msg_text
+                    single_item, matched_list = resolve_single_sku(
+                        actions_svc.config.catalogue,
+                        query=product_query,
+                        fallback_text=msg_text,
                     )
-                    if matching_items:
-                        resolved_sku = matching_items[0]["sku"]
+                    matching_items = [catalogue_item_to_dict(item) for item in matched_list]
+                    # Only auto-select when exactly 1 SKU matches; ask clarification on 0 or 2+
+                    if single_item is not None:
+                        resolved_sku = single_item.sku
 
-                qty = _coerce_int_qty(entities.get("quantity"))
+                qty = _coerce_int_qty(entities.get("quantity")) or extract_quantity_from_text(msg_text)
                 req_discount = _coerce_float_discount(entities.get("discount_pct"))
 
                 if resolved_sku and qty is not None:
@@ -1016,7 +1080,28 @@ def build_opspilot_graph(
 
         kipps.upsert_contact(KippsContact(**upsert_payload), sync_remote=False)
 
-        custom_fields: dict[str, Any] = {"last_intent": intent, "last_language": lang_code.lower()}
+        # Compute summary preview now so the single Kipps REST sync carries next_best_action & owner_brief
+        preview_contact = {
+            **contact_dict,
+            **upsert_payload,
+            "stage": target_stage,
+            "tags": list(dict.fromkeys([*(contact_dict.get("tags") or []), *tags])),
+        }
+        interim_summary_state: OpsPilotState = {
+            **state,
+            "contact": preview_contact,
+            "new_stage": target_stage,
+            "escalated": escalated,
+            "actions_taken": actions_taken,
+        }
+        preview_summary = _build_conversation_summary(interim_summary_state)
+
+        custom_fields: dict[str, Any] = {
+            "last_intent": intent,
+            "last_language": lang_code.lower(),
+            "next_best_action": preview_summary.next_best_action,
+            "owner_brief": preview_summary.owner_brief,
+        }
         if action_res.get("quote_id"):
             custom_fields["last_quote_id"] = action_res["quote_id"]
             custom_fields["last_quote_total_inr"] = action_res.get("total_inr")
@@ -1096,7 +1181,13 @@ def build_opspilot_graph(
             "escalated",
             trace_detail,
         )
+        updated_contact_dict = dict(state.get("contact") or {})
+        merged_cf = dict(updated_contact_dict.get("custom_fields") or {})
+        merged_cf["next_best_action"] = summary_obj.next_best_action
+        merged_cf["owner_brief"] = summary_obj.owner_brief
+        updated_contact_dict["custom_fields"] = merged_cf
         return {
+            "contact": updated_contact_dict,
             "actions_taken": actions_taken,
             "summary": summary_obj.model_dump(mode="json"),
             "scheduled_followups": [],
@@ -1163,6 +1254,35 @@ def build_opspilot_graph(
     def generate_summary(state: OpsPilotState) -> dict[str, Any]:
         t0 = time.perf_counter()
         summary_obj = _build_conversation_summary(state)
+        norm_phone = state.get("normalized_phone")
+        contact_dict = dict(state.get("contact") or {})
+        merged_cf = dict(contact_dict.get("custom_fields") or {})
+        merged_cf["next_best_action"] = summary_obj.next_best_action
+        merged_cf["owner_brief"] = summary_obj.owner_brief
+        contact_dict["custom_fields"] = merged_cf
+
+        # Persist summary fields onto local ContactMirror (0 extra live API calls)
+        if db is not None and norm_phone:
+            row = db.get(ContactMirror, norm_phone)
+            if row is not None:
+                try:
+                    existing_contact = KippsContact.model_validate_json(row.data_json)
+                    updated_cf = {
+                        **existing_contact.custom_fields,
+                        "next_best_action": summary_obj.next_best_action,
+                        "owner_brief": summary_obj.owner_brief,
+                    }
+                    row.data_json = existing_contact.model_copy(
+                        update={"custom_fields": updated_cf}
+                    ).model_dump_json()
+                    db.commit()
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to mirror summary fields onto ContactMirror for %s: %s",
+                        norm_phone,
+                        exc,
+                    )
+
         trace = _append_trace(
             state,
             "generate_summary",
@@ -1171,6 +1291,7 @@ def build_opspilot_graph(
             f"Built English ConversationSummary (stage={summary_obj.current_stage.value})",
         )
         return {
+            "contact": contact_dict if contact_dict else state.get("contact"),
             "summary": summary_obj.model_dump(mode="json"),
             "trace": trace,
         }

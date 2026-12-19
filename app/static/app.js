@@ -363,15 +363,26 @@ function renderInspector(detail) {
     .map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`)
     .join("");
 
+  const paymentGateHtml = `
+    <div class="payment-gate">
+      <label class="verify-gate-label">
+        <input id="verify-payment-checkbox" type="checkbox" />
+        <span>Payment received &amp; verified (required for WON)</span>
+      </label>
+      <input id="payment-ref-input" type="text" placeholder="Optional UTR / payment reference..." />
+    </div>
+  `;
+
   const escalationBanner = detail.escalated
     ? `
       <div class="escalation-box">
         <h4>Human-in-the-Loop Escalation Active</h4>
         <div class="muted">${escapeHtml(summary.owner_brief || "Customer request requires owner review.")}</div>
         <input id="resolve-note-input" type="text" style="margin-top:8px;" value="Approved by owner" placeholder="Enter resolution note..." />
+        ${paymentGateHtml}
         <div class="escalation-actions">
           <button id="btn-resolve-neg" class="btn btn-amber btn-sm" type="button">Approve (Negotiation)</button>
-          <button id="btn-resolve-won" class="btn btn-emerald btn-sm" type="button">Mark Won</button>
+          <button id="btn-resolve-won" class="btn btn-emerald btn-sm" type="button">Verify Payment &amp; Mark Won</button>
           <button id="btn-resolve-lost" class="btn btn-rose btn-sm" type="button">Mark Lost</button>
         </div>
       </div>
@@ -381,8 +392,9 @@ function renderInspector(detail) {
       <div class="sub-card" style="margin-top:10px;">
         <div style="font-size:11.5px;font-weight:700;color:var(--subtle);text-transform:uppercase;margin-bottom:6px;">Owner Stage Controls</div>
         <input id="resolve-note-input" type="text" value="Confirmed by owner" placeholder="Enter stage update note..." />
+        ${paymentGateHtml}
         <div class="escalation-actions">
-          <button id="btn-resolve-won" class="btn btn-emerald btn-sm" type="button">Mark Won</button>
+          <button id="btn-resolve-won" class="btn btn-emerald btn-sm" type="button">Verify Payment &amp; Mark Won</button>
           <button id="btn-resolve-lost" class="btn btn-rose btn-sm" type="button">Mark Lost</button>
         </div>
       </div>
@@ -484,6 +496,7 @@ function renderInspector(detail) {
       <span class="badge badge-neutral">Priority: ${escapeHtml(c.priority)}</span>
       <span class="badge badge-neutral">Lang: ${escapeHtml((detail.language || "en").toUpperCase())}</span>
       ${c.budget_inr ? `<span class="badge badge-emerald tabular">Budget: ${formatInr(c.budget_inr)}</span>` : ""}
+      ${c.custom_fields?.payment_verified ? `<span class="badge badge-emerald">Payment Verified${c.custom_fields?.payment_reference ? ` • ${escapeHtml(c.custom_fields.payment_reference)}` : ""}</span>` : ""}
     </div>
     <div class="score-bar-track"><div class="score-bar-fill" style="width:${Math.min(100, Math.max(0, c.lead_score || 0))}%"></div></div>
     ${tagsHtml ? `<div class="tag-row">${tagsHtml}</div>` : ""}
@@ -677,6 +690,23 @@ async function triggerVoiceOutcome(phone, outcome) {
 
 async function resolveLeadEscalation(phone, nextStage) {
   if (state.resolvingEscalation) return;
+  const noteInput = document.getElementById("resolve-note-input");
+  const note = (noteInput?.value || "").trim() || `Approved to ${nextStage}`;
+  const verifyCheckbox = document.getElementById("verify-payment-checkbox");
+  const paymentRefInput = document.getElementById("payment-ref-input");
+  const paymentRef = (paymentRefInput?.value || "").trim() || null;
+
+  const bodyPayload = { resolution_note: note, next_stage: nextStage };
+  if (nextStage === "WON") {
+    if (!verifyCheckbox?.checked) {
+      showToast("Confirm 'Payment received & verified' before marking lead WON.", "error");
+      verifyCheckbox?.focus();
+      return;
+    }
+    bodyPayload.payment_verified = true;
+    bodyPayload.payment_reference = paymentRef;
+  }
+
   const actionButtons = [
     document.getElementById("btn-resolve-neg"),
     document.getElementById("btn-resolve-won"),
@@ -687,15 +717,15 @@ async function resolveLeadEscalation(phone, nextStage) {
     btn.disabled = true;
   });
 
-  const noteInput = document.getElementById("resolve-note-input");
-  const note = (noteInput?.value || "").trim() || `Approved to ${nextStage}`;
   try {
     const res = await apiFetch(`/api/v1/conversations/${encodeURIComponent(phone)}/resolve`, {
       method: "POST",
-      body: JSON.stringify({ resolution_note: note, next_stage: nextStage }),
+      body: JSON.stringify(bodyPayload),
     });
     if (res.duplicate_ignored) {
       showToast(`Already resolved -> ${res.stage}`, "ok");
+    } else if (nextStage === "WON") {
+      showToast(`Payment verified & lead marked WON${paymentRef ? ` (${paymentRef})` : ""}.`, "ok");
     } else {
       showToast(`Escalation resolved -> ${res.stage}`, "ok");
     }

@@ -50,6 +50,10 @@ from app.services.llm_client import LLMClient
 
 logger = logging.getLogger(__name__)
 
+
+class PaymentVerificationRequiredError(ValueError):
+    """Raised when attempting to transition a lead to WON without owner payment verification."""
+
 _QUALIFIED_AND_BEYOND = frozenset(
     {
         LeadStage.QUALIFIED.value,
@@ -171,6 +175,7 @@ def get_dashboard_overview(
             "escalated": bool(conv.escalated) if conv is not None else False,
             "updated_at": updated_dt.isoformat(),
             "owner_brief": str(summary.get("owner_brief") or ""),
+            "next_best_action": str(summary.get("next_best_action") or ""),
             "pending_followups": pending_count_by_phone.get(contact.phone, 0),
         }
         leads.append(card)
@@ -382,10 +387,18 @@ def resolve_escalation(
     resolution_note: str,
     next_stage: LeadStage = LeadStage.NEGOTIATION,
     settings: Optional[Settings] = None,
+    payment_verified: Optional[bool] = None,
+    payment_reference: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Resolve an escalated conversation, approve pending quotations, notify customer, and stay idempotent."""
+    """Resolve an escalated conversation, enforce payment-verified WON, promote quotes, notify customer, and stay idempotent."""
     cfg = settings or get_settings()
     norm_phone = normalize_phone(phone)
+
+    if next_stage == LeadStage.WON and payment_verified is False:
+        raise PaymentVerificationRequiredError(
+            "Cannot mark lead as WON without explicit owner payment verification (payment_verified=true)."
+        )
+
     conv = db.scalar(
         select(Conversation)
         .where(Conversation.phone == norm_phone)
@@ -397,7 +410,12 @@ def resolve_escalation(
         raise LookupError(f"Conversation or contact not found for {norm_phone}")
 
     note = (resolution_note or "").strip() or "Reviewed by owner"
-    audit_text = f"[Owner Resolution -> {next_stage.value}] {note}"
+    clean_ref = (payment_reference or "").strip() or None
+    ref_suffix = f" [Ref: {clean_ref}]" if clean_ref else ""
+    if next_stage == LeadStage.WON:
+        audit_text = f"[Owner Payment Verified -> WON]{ref_suffix} {note}"
+    else:
+        audit_text = f"[Owner Resolution -> {next_stage.value}] {note}"
 
     # Idempotency guard: if already non-escalated at the same stage with identical latest audit log, no-op.
     if conv is not None and not conv.escalated and conv.stage == next_stage.value:
@@ -428,6 +446,8 @@ def resolve_escalation(
                     "customer_notified": False,
                     "duplicate_ignored": True,
                     "approved_quote_id": None,
+                    "payment_verified": next_stage == LeadStage.WON,
+                    "payment_reference": clean_ref,
                     "notification_status": "SKIPPED_DUPLICATE",
                     "sync_warning": None,
                     "contact": (
@@ -439,9 +459,21 @@ def resolve_escalation(
 
     now_iso = utcnow().isoformat()
 
-    # Promote latest PENDING_APPROVAL quotation to ISSUED on owner approval
+    # Promote latest quotation: PENDING_APPROVAL -> ISSUED (Negotiation), or PENDING_APPROVAL/ISSUED -> PAID (WON)
     approved_quote: Optional[Quotation] = None
-    if next_stage in (LeadStage.NEGOTIATION, LeadStage.WON):
+    if next_stage == LeadStage.WON:
+        latest_quote = db.scalar(
+            select(Quotation)
+            .where(
+                Quotation.phone == norm_phone,
+                Quotation.status.in_(("PENDING_APPROVAL", "ISSUED", "ACCEPTED")),
+            )
+            .order_by(Quotation.created_at.desc())
+        )
+        if latest_quote is not None:
+            latest_quote.status = "PAID"
+            approved_quote = latest_quote
+    elif next_stage == LeadStage.NEGOTIATION:
         pending_quote = db.scalar(
             select(Quotation)
             .where(
@@ -453,6 +485,17 @@ def resolve_escalation(
         if pending_quote is not None:
             pending_quote.status = "ISSUED"
             approved_quote = pending_quote
+
+    if next_stage == LeadStage.WON:
+        resolved_nba = (
+            f"Payment verified{ref_suffix}; share dispatch confirmation with customer."
+        )
+    elif next_stage == LeadStage.LOST:
+        resolved_nba = "Re-engage in 30 days or archive (marked LOST by owner)."
+    else:
+        resolved_nba = f"Stage updated to {next_stage.value} by owner."
+
+    resolved_brief = f"Owner resolution ({next_stage.value}){ref_suffix}: {note}"
 
     if conv is not None:
         conv.escalated = False
@@ -466,6 +509,8 @@ def resolve_escalation(
                 "role": "system",
                 "author": "owner",
                 "text": audit_text,
+                "payment_verified": True if next_stage == LeadStage.WON else None,
+                "payment_reference": clean_ref if next_stage == LeadStage.WON else None,
                 "timestamp": now_iso,
             }
         )
@@ -476,7 +521,7 @@ def resolve_escalation(
             trace = []
         detail_str = f"Resolved escalation to {next_stage.value}: {note}"
         if approved_quote is not None:
-            detail_str += f" (quote {approved_quote.quote_id} -> ISSUED)"
+            detail_str += f" (quote {approved_quote.quote_id} -> {approved_quote.status})"
         trace.append(
             {
                 "node": "owner_resolution",
@@ -491,40 +536,65 @@ def resolve_escalation(
         if isinstance(summary_data, dict):
             summary_data["current_stage"] = next_stage.value
             existing_brief = str(summary_data.get("owner_brief") or "").strip()
-            summary_data["owner_brief"] = (
-                f"{existing_brief} | Owner resolution ({next_stage.value}): {note}".strip(" |")
+            resolved_brief = (
+                f"{existing_brief} | Owner resolution ({next_stage.value}){ref_suffix}: {note}".strip(" |")
             )
-            summary_data["next_best_action"] = f"Stage updated to {next_stage.value} by owner."
+            summary_data["owner_brief"] = resolved_brief
+            summary_data["next_best_action"] = resolved_nba
             actions = list(summary_data.get("actions_taken") or [])
             if "owner_resolved" not in actions:
                 actions.append("owner_resolved")
+            if next_stage == LeadStage.WON and "payment_verified" not in actions:
+                actions.append("payment_verified")
             if approved_quote is not None:
-                approved_tag = f"quote_approved:{approved_quote.quote_id}"
+                approved_tag = (
+                    f"quote_paid:{approved_quote.quote_id}"
+                    if approved_quote.status == "PAID"
+                    else f"quote_approved:{approved_quote.quote_id}"
+                )
                 if approved_tag not in actions:
                     actions.append(approved_tag)
             summary_data["actions_taken"] = actions
         else:
             actions = ["owner_resolved"]
+            if next_stage == LeadStage.WON:
+                actions.append("payment_verified")
             if approved_quote is not None:
-                actions.append(f"quote_approved:{approved_quote.quote_id}")
+                actions.append(
+                    f"quote_paid:{approved_quote.quote_id}"
+                    if approved_quote.status == "PAID"
+                    else f"quote_approved:{approved_quote.quote_id}"
+                )
             summary_data = ConversationSummary(
                 intent=Intent.GENERAL_SUPPORT,
                 current_stage=next_stage,
                 actions_taken=actions,
-                next_best_action=f"Stage updated to {next_stage.value} by owner.",
-                owner_brief=f"Owner resolution ({next_stage.value}): {note}",
+                next_best_action=resolved_nba,
+                owner_brief=resolved_brief,
             ).model_dump(mode="json")
         conv.summary_json = json.dumps(summary_data, ensure_ascii=False)
 
     db.commit()
+
+    sync_tags = ["Owner Reviewed"]
+    sync_custom_fields: dict[str, Any] = {
+        "resolution_note": note,
+        "next_best_action": resolved_nba,
+        "owner_brief": resolved_brief,
+    }
+    if next_stage == LeadStage.WON:
+        sync_tags.append("Payment Verified")
+        sync_custom_fields["payment_verified"] = True
+        if clean_ref:
+            sync_custom_fields["payment_reference"] = clean_ref
 
     sync_warning: Optional[str] = None
     try:
         updated_contact = kipps_client.update_stage_and_tags(
             norm_phone,
             next_stage,
-            ["Owner Reviewed"],
-            {"resolution_note": note},
+            sync_tags,
+            sync_custom_fields,
         )
     except (httpx.HTTPError, ValueError, CreditLimitExceededError) as exc:
         logger.warning(
@@ -605,10 +675,24 @@ def resolve_escalation(
         or "Customer"
     )
     quote_id_param = approved_quote.quote_id if approved_quote is not None else "N/A"
+    product_summary = ""
+    if approved_quote is not None:
+        q_items = _safe_json_loads(approved_quote.items_json, [])
+        if isinstance(q_items, list) and q_items and isinstance(q_items[0], dict):
+            pname = str(q_items[0].get("name") or q_items[0].get("sku") or "").strip()
+            qty = q_items[0].get("quantity")
+            product_summary = f"{pname} (x{qty})" if pname and qty else pname
+    if not product_summary and updated_contact and updated_contact.interested_product:
+        product_summary = str(updated_contact.interested_product)
+
     status_summary = (
-        f"Approved {disc_val}% discount, total INR {total_fmt}"
-        if approved_quote is not None
-        else f"Stage updated to {next_stage.value}: {note}"
+        f"Payment verified ({next_stage.value}){ref_suffix}: {note}"
+        if next_stage == LeadStage.WON
+        else (
+            f"Approved {disc_val}% discount, total INR {total_fmt}"
+            if approved_quote is not None
+            else f"Stage updated to {next_stage.value}: {note}"
+        )
     )
     template_name = "opspilot_order_escalation_update"
     template_params = [customer_name, quote_id_param, status_summary]
@@ -622,6 +706,12 @@ def resolve_escalation(
                 customer_msg,
                 template_name=template_name,
                 template_params=template_params,
+                first_name=customer_name,
+                quote_id=approved_quote.quote_id if approved_quote is not None else "",
+                status_summary=status_summary,
+                product_summary=product_summary,
+                grand_total_inr=total_fmt,
+                pdf_url=pdf_url or "",
             )
             notification_status = str(notify_res.get("status") or "SKIPPED").upper()
             customer_notified = notification_status == "SENT"
@@ -675,6 +765,9 @@ def resolve_escalation(
         "customer_notified": customer_notified,
         "duplicate_ignored": False,
         "approved_quote_id": approved_quote.quote_id if approved_quote is not None else None,
+        "approved_quote_status": approved_quote.status if approved_quote is not None else None,
+        "payment_verified": next_stage == LeadStage.WON,
+        "payment_reference": clean_ref,
         "pdf_url": pdf_url,
         "notification_status": notification_status,
         "template_name": template_name,

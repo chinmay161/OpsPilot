@@ -3,17 +3,32 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Union
 from uuid import uuid4
 
+import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import BusinessConfig, load_business_config
 from app.db.models import ContactMirror, Conversation, FollowUp, utcnow
 from app.db.session import normalize_phone
-from app.integrations.kipps_client import KippsClient, get_kipps_client
+from app.integrations.kipps_client import (
+    CreditLimitExceededError,
+    KippsClient,
+    get_kipps_client,
+)
+
+logger = logging.getLogger(__name__)
+
+_AUTO_LOST_NEXT_BEST_ACTION = (
+    "Re-engage in 30 days or archive (follow-up sequence exhausted)"
+)
+_AUTO_LOST_AUDIT_TEXT = (
+    "[Auto-Lifecycle -> LOST] Follow-up sequence exhausted with no customer response"
+)
 from app.models.schemas import (
     ConversationSummary,
     FollowUpChannel,
@@ -186,9 +201,54 @@ class FollowUpService:
     def _count_pending(self, norm_phone: str) -> int:
         stmt = select(func.count(FollowUp.id)).where(
             FollowUp.phone == norm_phone,
-            FollowUp.status == FollowUpStatus.PENDING.value,
+            FollowUp.status.in_((FollowUpStatus.PENDING.value, "SCHEDULED")),
         )
         return int(self.db.scalar(stmt) or 0)
+
+    def _get_sequence_start_and_max_step(
+        self, norm_phone: str
+    ) -> tuple[Optional[datetime], int]:
+        """Return (earliest_created_at, max_step_number) for the active/non-cancelled sequence."""
+        rows = list(
+            self.db.scalars(
+                select(FollowUp).where(
+                    FollowUp.phone == norm_phone,
+                    FollowUp.status != FollowUpStatus.CANCELLED.value,
+                )
+            )
+        )
+        if not rows:
+            return None, 0
+        start_dt = min(_as_utc(r.created_at) for r in rows)
+        max_step = max(int(r.step_number) for r in rows)
+        return start_dt, max_step
+
+    def _has_customer_reply_since(
+        self, conv: Optional[Conversation], since_dt: Optional[datetime]
+    ) -> bool:
+        """Return True if an inbound customer message exists strictly after since_dt."""
+        if conv is None or since_dt is None:
+            return False
+        try:
+            msgs = json.loads(conv.messages_json or "[]")
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(msgs, list):
+            return False
+        cutoff = _as_utc(since_dt)
+        for msg in msgs:
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                continue
+            raw_ts = msg.get("timestamp")
+            if not isinstance(raw_ts, str) or not raw_ts.strip():
+                continue
+            try:
+                parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if _as_utc(parsed) > cutoff:
+                return True
+        return False
 
     def _get_contact_stage(self, norm_phone: str) -> LeadStage:
         mirror = self.db.get(ContactMirror, norm_phone)
@@ -258,13 +318,13 @@ class FollowUpService:
     def cancel_pending_followups(
         self, phone: str, reason: str = "customer_replied"
     ) -> int:
-        """Cancel all PENDING follow-up jobs for a phone number."""
+        """Cancel all PENDING / SCHEDULED follow-up jobs for a phone number."""
         norm_phone = normalize_phone(phone)
         rows = list(
             self.db.scalars(
                 select(FollowUp).where(
                     FollowUp.phone == norm_phone,
-                    FollowUp.status == FollowUpStatus.PENDING.value,
+                    FollowUp.status.in_((FollowUpStatus.PENDING.value, "SCHEDULED")),
                 )
             )
         )
@@ -275,6 +335,16 @@ class FollowUpService:
         for row in rows:
             row.status = FollowUpStatus.CANCELLED.value
             row.executed_at = now
+        mirror = self.db.get(ContactMirror, norm_phone)
+        if mirror is not None:
+            try:
+                contact = KippsContact.model_validate_json(mirror.data_json)
+                cf = {**contact.custom_fields, "last_followup_cancel_reason": reason}
+                mirror.data_json = contact.model_copy(
+                    update={"custom_fields": cf}
+                ).model_dump_json()
+            except Exception:
+                pass
         self.db.commit()
         return len(rows)
 
@@ -394,20 +464,49 @@ class FollowUpService:
         if job is None:
             raise ValueError(f"FollowUp job {job_id!r} not found")
 
-        if job.status != FollowUpStatus.PENDING.value:
+        if job.status not in (FollowUpStatus.PENDING.value, "SCHEDULED"):
             return {
                 "job_id": job.id,
                 "step_number": job.step_number,
                 "channel": job.channel,
                 "status": job.status,
                 "phone": job.phone,
+                "stage": self._get_contact_stage(job.phone).value,
+                "auto_lost": False,
                 "skipped": True,
                 "action_result": None,
                 "remaining_pending": self._count_pending(job.phone),
             }
 
+        seq_start, max_step = self._get_sequence_start_and_max_step(job.phone)
+        conv = self.db.scalar(
+            select(Conversation)
+            .where(Conversation.phone == job.phone)
+            .order_by(Conversation.updated_at.desc())
+        )
         current_stage = self._get_contact_stage(job.phone)
+        final_stage = current_stage
+        auto_lost_triggered = False
         action_result: Any = None
+        is_owner_alert = job.channel == FollowUpChannel.OWNER_ALERT.value
+
+        # Determine if completing this job exhausts the follow-up sequence with no reply
+        other_pending_count = int(
+            self.db.scalar(
+                select(func.count(FollowUp.id)).where(
+                    FollowUp.phone == job.phone,
+                    FollowUp.id != job.id,
+                    FollowUp.status.in_((FollowUpStatus.PENDING.value, "SCHEDULED")),
+                )
+            )
+            or 0
+        )
+        will_exhaust_sequence = (
+            other_pending_count == 0
+            and (is_owner_alert or int(job.step_number) >= max_step)
+            and current_stage not in (LeadStage.WON, LeadStage.LOST)
+            and not self._has_customer_reply_since(conv, seq_start)
+        )
 
         if job.channel == FollowUpChannel.WHATSAPP.value:
             action_result = self.kipps_client.send_whatsapp_message(
@@ -416,16 +515,17 @@ class FollowUpService:
                 template_name=getattr(job, "template_name", None),
                 requires_template=bool(getattr(job, "requires_template", False)),
             )
-            self.kipps_client.update_stage_and_tags(
-                phone=job.phone,
-                stage=current_stage,
-                add_tags=[f"Follow-up Sent (Step {job.step_number})"],
-                custom_fields={
-                    "last_followup_step": job.step_number,
-                    "last_template_name": getattr(job, "template_name", None),
-                },
-            )
             job.status = FollowUpStatus.SENT.value
+            if not will_exhaust_sequence:
+                self.kipps_client.update_stage_and_tags(
+                    phone=job.phone,
+                    stage=current_stage,
+                    add_tags=[f"Follow-up Sent (Step {job.step_number})"],
+                    custom_fields={
+                        "last_followup_step": job.step_number,
+                        "last_template_name": getattr(job, "template_name", None),
+                    },
+                )
 
         elif job.channel == FollowUpChannel.VOICE.value:
             try:
@@ -439,13 +539,14 @@ class FollowUpService:
                 action_result = self.kipps_client.trigger_voice_call(
                     job.phone, script_context
                 )
-                self.kipps_client.update_stage_and_tags(
-                    phone=job.phone,
-                    stage=current_stage,
-                    add_tags=["Voice Fallback Triggered"],
-                    custom_fields={"last_followup_step": job.step_number},
-                )
                 job.status = FollowUpStatus.SENT.value
+                if not will_exhaust_sequence:
+                    self.kipps_client.update_stage_and_tags(
+                        phone=job.phone,
+                        stage=current_stage,
+                        add_tags=["Voice Fallback Triggered"],
+                        custom_fields={"last_followup_step": job.step_number},
+                    )
             except Exception as exc:
                 err_msg = str(exc)
                 is_disabled = "KIPPS_VOICE_ENABLED=false" in err_msg or "disabled" in err_msg.lower()
@@ -461,31 +562,126 @@ class FollowUpService:
                     "error": err_msg,
                 }
 
-        elif job.channel == FollowUpChannel.OWNER_ALERT.value:
+        elif is_owner_alert:
             summary = self._build_owner_summary(job.phone, job.message_template)
+            if will_exhaust_sequence:
+                summary = summary.model_copy(
+                    update={
+                        "current_stage": LeadStage.LOST,
+                        "next_best_action": _AUTO_LOST_NEXT_BEST_ACTION,
+                        "owner_brief": f"{summary.owner_brief} | Auto-Lifecycle -> LOST: follow-up sequence exhausted".strip(" |"),
+                        "actions_taken": list(
+                            dict.fromkeys([*summary.actions_taken, "auto_lost_exhausted"])
+                        ),
+                    }
+                )
             action_result = self.kipps_client.handoff_to_human(job.phone, summary)
-            self.kipps_client.update_stage_and_tags(
-                phone=job.phone,
-                stage=current_stage,
-                add_tags=["Inactive Lead Escalated"],
-                custom_fields={"inactive_lead_escalated": True},
-            )
-            conv = self.db.scalar(
-                select(Conversation)
-                .where(Conversation.phone == job.phone)
-                .order_by(Conversation.updated_at.desc())
-            )
             if conv is not None:
                 conv.escalated = True
                 conv.summary_json = summary.model_dump_json()
             job.status = FollowUpStatus.ESCALATED.value
+            if not will_exhaust_sequence:
+                self.kipps_client.update_stage_and_tags(
+                    phone=job.phone,
+                    stage=current_stage,
+                    add_tags=["Inactive Lead Escalated"],
+                    custom_fields={
+                        "inactive_lead_escalated": True,
+                        "next_best_action": summary.next_best_action,
+                        "owner_brief": summary.owner_brief,
+                    },
+                )
 
         else:
             job.status = FollowUpStatus.SENT.value
             action_result = {"status": "unknown_channel_noop", "channel": job.channel}
 
         job.executed_at = utcnow()
-        self.db.commit()
+
+        if will_exhaust_sequence:
+            auto_lost_triggered = True
+            final_stage = LeadStage.LOST
+            now_iso = job.executed_at.isoformat()
+            lost_summary = self._build_owner_summary(job.phone, job.message_template).model_copy(
+                update={
+                    "current_stage": LeadStage.LOST,
+                    "next_best_action": _AUTO_LOST_NEXT_BEST_ACTION,
+                    "actions_taken": list(
+                        dict.fromkeys(["owner_alert_triggered", "auto_lost_exhausted"])
+                    ),
+                }
+            )
+            if "Auto-Lifecycle -> LOST" not in lost_summary.owner_brief:
+                lost_summary = lost_summary.model_copy(
+                    update={
+                        "owner_brief": f"{lost_summary.owner_brief} | Auto-Lifecycle -> LOST: follow-up sequence exhausted".strip(" |")
+                    }
+                )
+            if conv is not None:
+                conv.stage = LeadStage.LOST.value
+                conv.summary_json = lost_summary.model_dump_json()
+                try:
+                    msgs = json.loads(conv.messages_json or "[]")
+                    if not isinstance(msgs, list):
+                        msgs = []
+                except json.JSONDecodeError:
+                    msgs = []
+                msgs.append(
+                    {
+                        "role": "system",
+                        "author": "auto_lifecycle",
+                        "text": _AUTO_LOST_AUDIT_TEXT,
+                        "timestamp": now_iso,
+                    }
+                )
+                conv.messages_json = json.dumps(msgs, ensure_ascii=False)
+                try:
+                    trace = json.loads(conv.trace_json or "[]")
+                    if not isinstance(trace, list):
+                        trace = []
+                except json.JSONDecodeError:
+                    trace = []
+                trace.append(
+                    {
+                        "node": "auto_lifecycle_lost",
+                        "status": "ok",
+                        "duration_ms": 0.0,
+                        "detail": _AUTO_LOST_AUDIT_TEXT,
+                    }
+                )
+                conv.trace_json = json.dumps(trace, ensure_ascii=False)
+
+            self.db.commit()
+
+            add_tags = ["Auto-Lost"]
+            if is_owner_alert:
+                add_tags.append("Inactive Lead Escalated")
+            elif job.channel == FollowUpChannel.WHATSAPP.value:
+                add_tags.append(f"Follow-up Sent (Step {job.step_number})")
+            elif job.channel == FollowUpChannel.VOICE.value and job.status == FollowUpStatus.SENT.value:
+                add_tags.append("Voice Fallback Triggered")
+
+            try:
+                self.kipps_client.update_stage_and_tags(
+                    phone=job.phone,
+                    stage=LeadStage.LOST,
+                    add_tags=add_tags,
+                    custom_fields={
+                        "inactive_lead_escalated": is_owner_alert,
+                        "auto_lost_reason": "followup_sequence_exhausted",
+                        "last_followup_step": job.step_number,
+                        "next_best_action": _AUTO_LOST_NEXT_BEST_ACTION,
+                        "owner_brief": lost_summary.owner_brief,
+                    },
+                )
+            except (httpx.HTTPError, ValueError, CreditLimitExceededError) as exc:
+                logger.warning(
+                    "Kipps CRM sync warning during auto-LOST for %s: %s",
+                    job.phone,
+                    exc,
+                )
+        else:
+            self.db.commit()
 
         return {
             "job_id": job.id,
@@ -493,6 +689,8 @@ class FollowUpService:
             "channel": job.channel,
             "status": job.status,
             "phone": job.phone,
+            "stage": final_stage.value,
+            "auto_lost": auto_lost_triggered,
             "action_result": action_result,
             "remaining_pending": self._count_pending(job.phone),
         }
@@ -609,6 +807,14 @@ class FollowUpService:
                 if current_stage in _VOICE_REENGAGED_ADVANCE_FROM
                 else current_stage
             )
+            voice_nba = (
+                f"Follow up on re-engaged voice call ({outcome_norm}) and confirm next step."
+            )
+            voice_brief = (
+                f"Voice call completed for {norm_phone}"
+                + (f" (call_id={call_id})" if call_id else "")
+                + (f". Notes: {transcript}" if transcript else ".")
+            )
             updated_contact = self.kipps_client.update_stage_and_tags(
                 phone=norm_phone,
                 stage=target_stage,
@@ -617,6 +823,8 @@ class FollowUpService:
                     "last_voice_outcome": outcome_norm,
                     "last_voice_call_id": call_id,
                     "last_voice_transcript": transcript,
+                    "next_best_action": voice_nba,
+                    "owner_brief": voice_brief,
                 },
             )
             if conv is None:
@@ -662,6 +870,8 @@ class FollowUpService:
             custom_fields={
                 "last_voice_outcome": outcome_norm,
                 "last_voice_call_id": call_id,
+                "next_best_action": summary.next_best_action,
+                "owner_brief": summary.owner_brief,
             },
         )
         cancelled = self.cancel_pending_followups(

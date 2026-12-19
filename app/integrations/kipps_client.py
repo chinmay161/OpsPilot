@@ -13,8 +13,8 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings, get_settings
-from app.db.models import ContactMirror, KippsOutbox, KippsUsageLog
+from app.core.config import Settings, build_quotation_pdf_url, get_settings
+from app.db.models import ContactMirror, Conversation, KippsOutbox, KippsUsageLog, Quotation
 from app.db.session import normalize_phone
 from app.models.schemas import ConversationSummary, KippsContact, LeadStage, Priority
 
@@ -633,6 +633,69 @@ class LiveKippsClient:
             return None
         return KippsContact.model_validate_json(row.data_json)
 
+    def _get_latest_summary_fields(self, norm_phone: str) -> tuple[str, str]:
+        """Return (next_best_action, owner_brief) from latest Conversation summary, or ('', '')."""
+        conv = self.db.scalar(
+            select(Conversation)
+            .where(Conversation.phone == norm_phone)
+            .order_by(Conversation.updated_at.desc())
+        )
+        if conv is None or not conv.summary_json:
+            return "", ""
+        try:
+            data = json.loads(conv.summary_json)
+        except json.JSONDecodeError:
+            return "", ""
+        if not isinstance(data, dict):
+            return "", ""
+        return (
+            str(data.get("next_best_action") or "").strip(),
+            str(data.get("owner_brief") or "").strip(),
+        )
+
+    def _get_latest_quote_campaign_fields(self, norm_phone: str) -> dict[str, str]:
+        """Return flat string quote metadata from the latest Quotation for campaign webhooks."""
+        quote = self.db.scalar(
+            select(Quotation)
+            .where(Quotation.phone == norm_phone)
+            .order_by(Quotation.created_at.desc())
+        )
+        if quote is None:
+            return {
+                "quote_id": "",
+                "product_summary": "",
+                "grand_total_inr": "",
+                "pdf_url": "",
+                "status_summary": "",
+            }
+        product_summary = ""
+        try:
+            items = json.loads(quote.items_json or "[]")
+            if isinstance(items, list) and items and isinstance(items[0], dict):
+                first_item = items[0]
+                pname = str(first_item.get("name") or first_item.get("sku") or "").strip()
+                qty = first_item.get("quantity")
+                product_summary = f"{pname} (x{qty})" if pname and qty else pname
+        except json.JSONDecodeError:
+            product_summary = ""
+        total_str = f"{float(quote.total_inr):,.2f}".rstrip("0").rstrip(".")
+        return {
+            "quote_id": str(quote.quote_id or ""),
+            "product_summary": product_summary,
+            "grand_total_inr": total_str,
+            "pdf_url": build_quotation_pdf_url(quote.quote_id, self.settings),
+            "status_summary": f"Quote {quote.quote_id} ({quote.status}), total INR {total_str}",
+        }
+
+    @staticmethod
+    def _clean_campaign_str(value: Any, fallback: str = "") -> str:
+        if value is None:
+            return fallback
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned if cleaned else fallback
+        return str(value)
+
     @staticmethod
     def _build_flat_crm_payload(
         contact: KippsContact, event_type: str
@@ -660,28 +723,96 @@ class LiveKippsClient:
         contact: Optional[KippsContact],
         **extra: Any,
     ) -> dict[str, Any]:
-        name = contact.name if contact else None
-        first_name, last_name = _split_name(name)
+        raw_name = (
+            extra.get("first_name")
+            or extra.get("customer_name")
+            or (contact.name if contact else None)
+            or ""
+        )
+        customer_name = str(raw_name).strip() or "Customer"
+        _, last_name = _split_name(contact.name if contact else None)
         cf = dict(contact.custom_fields) if contact else {}
+
+        quote_id = LiveKippsClient._clean_campaign_str(extra.get("quote_id"))
+        if not quote_id:
+            quote_id = LiveKippsClient._clean_campaign_str(cf.get("last_quote_id"))
+
+        product_summary = LiveKippsClient._clean_campaign_str(extra.get("product_summary"))
+        if not product_summary and contact and contact.interested_product:
+            product_summary = LiveKippsClient._clean_campaign_str(contact.interested_product)
+
+        grand_total_raw = extra.get("grand_total_inr")
+        if grand_total_raw is None:
+            grand_total_raw = cf.get("last_quote_total_inr")
+        grand_total_inr = LiveKippsClient._clean_campaign_str(grand_total_raw)
+
+        pdf_url = LiveKippsClient._clean_campaign_str(extra.get("pdf_url"))
+        template_name = LiveKippsClient._clean_campaign_str(extra.get("template_name"))
+        status_summary = LiveKippsClient._clean_campaign_str(extra.get("status_summary"))
+        message_val = LiveKippsClient._clean_campaign_str(extra.get("message"))
+        owner_brief = LiveKippsClient._clean_campaign_str(
+            extra.get("owner_brief") or cf.get("owner_brief")
+        )
+        next_best_action = LiveKippsClient._clean_campaign_str(
+            extra.get("next_best_action") or cf.get("next_best_action")
+        )
+        interested_product = LiveKippsClient._clean_campaign_str(
+            contact.interested_product if contact else None
+        )
+        budget_val = contact.budget_inr if (contact and contact.budget_inr is not None) else ""
+
         payload: dict[str, Any] = {
             "phone": norm_phone,
             "phone_number": norm_phone,
-            "first_name": first_name,
-            "last_name": last_name,
-            "name": name,
-            "message": extra.get("message"),
-            "template_name": extra.get("template_name"),
+            "first_name": customer_name,
+            "last_name": LiveKippsClient._clean_campaign_str(last_name),
+            "name": customer_name,
+            "quote_id": quote_id,
+            "status_summary": status_summary,
+            "product_summary": product_summary,
+            "grand_total_inr": grand_total_inr,
+            "pdf_url": pdf_url,
+            "message": message_val,
+            "template_name": template_name,
             "requires_template": bool(extra.get("requires_template", False)),
             "lead_stage": contact.stage.value if contact else LeadStage.NEW_LEAD.value,
             "lead_score": contact.lead_score if contact else 0,
-            "budget_inr": contact.budget_inr if contact else None,
-            "interested_product": contact.interested_product if contact else None,
-            "owner_brief": extra.get("owner_brief") or cf.get("owner_brief"),
+            "budget_inr": budget_val,
+            "interested_product": interested_product,
+            "owner_brief": owner_brief,
+            "next_best_action": next_best_action,
             "tags": list(contact.tags) if contact else [],
         }
         for key, value in extra.items():
-            if value is not None or key not in payload:
-                payload[key] = value
+            if value is None:
+                if key not in payload:
+                    payload[key] = ""
+                continue
+            payload[key] = value
+        # Ensure flat top-level keys remain non-None strings
+        for str_key in (
+            "phone",
+            "first_name",
+            "quote_id",
+            "status_summary",
+            "product_summary",
+            "grand_total_inr",
+            "pdf_url",
+            "template_name",
+            "owner_brief",
+            "next_best_action",
+            "message",
+            "last_name",
+            "name",
+            "interested_product",
+        ):
+            if payload.get(str_key) is None:
+                payload[str_key] = ""
+            elif str_key == "first_name" and not str(payload[str_key]).strip():
+                payload[str_key] = "Customer"
+        for k, v in list(payload.items()):
+            if v is None:
+                payload[k] = ""
         return payload
 
     def _post_webhook(
@@ -926,6 +1057,14 @@ class LiveKippsClient:
             str(cf.get("language") or cf.get("last_language") or "en").strip().lower()
             or "en"
         )
+        nba_val = str(cf.get("next_best_action") or "").strip()
+        brief_val = str(cf.get("owner_brief") or "").strip()
+        if not nba_val or not brief_val:
+            conv_nba, conv_brief = self._get_latest_summary_fields(norm_phone)
+            if not nba_val and conv_nba:
+                nba_val = conv_nba
+            if not brief_val and conv_brief:
+                brief_val = conv_brief
         cf.update(
             {
                 "lead_stage": contact.stage.value,
@@ -936,6 +1075,8 @@ class LiveKippsClient:
                 "city": contact.city,
                 "business_name": contact.business,
                 "language": language_val,
+                "next_best_action": nba_val,
+                "owner_brief": brief_val,
             }
         )
         payload: dict[str, Any] = {
@@ -1086,17 +1227,44 @@ class LiveKippsClient:
         text: str,
         template_name: Optional[str] = None,
         requires_template: bool = False,
+        *,
+        quote_id: Optional[str] = None,
+        status_summary: Optional[str] = None,
+        product_summary: Optional[str] = None,
+        grand_total_inr: Optional[Any] = None,
+        pdf_url: Optional[str] = None,
+        first_name: Optional[str] = None,
     ) -> dict[str, Any]:
         norm_phone = normalize_phone(phone)
         contact = self._get_local_contact(norm_phone)
+        quote_meta = self._get_latest_quote_campaign_fields(norm_phone)
+        resolved_status = (
+            status_summary
+            if status_summary is not None
+            else (quote_meta["status_summary"] or text[:240])
+        )
         payload = self._build_campaign_contact_payload(
             norm_phone,
             contact,
             event_type="whatsapp_message",
+            first_name=first_name,
             message=text,
             requires_template=bool(requires_template),
-            template_name=template_name,
-            contact_name=contact.name if contact else None,
+            template_name=template_name or "",
+            quote_id=quote_id if quote_id is not None else quote_meta["quote_id"],
+            status_summary=resolved_status,
+            product_summary=(
+                product_summary
+                if product_summary is not None
+                else (quote_meta["product_summary"] or (contact.interested_product if contact else ""))
+            ),
+            grand_total_inr=(
+                grand_total_inr
+                if grand_total_inr is not None
+                else quote_meta["grand_total_inr"]
+            ),
+            pdf_url=pdf_url if pdf_url is not None else quote_meta["pdf_url"],
+            contact_name=(contact.name if contact and contact.name else "Customer"),
         )
         return self._post_webhook(
             self.settings.KIPPS_FOLLOWUP_WEBHOOK_URL,
@@ -1111,12 +1279,20 @@ class LiveKippsClient:
         text: str,
         template_name: str = "opspilot_order_escalation_update",
         template_params: Optional[list[str]] = None,
+        *,
+        quote_id: Optional[str] = None,
+        status_summary: Optional[str] = None,
+        product_summary: Optional[str] = None,
+        grand_total_inr: Optional[Any] = None,
+        pdf_url: Optional[str] = None,
+        first_name: Optional[str] = None,
     ) -> dict[str, Any]:
         """Dispatch an owner approval/escalation update via KIPPS_HANDOFF_CAMPAIGN_WEBHOOK_URL.
 
         Kipps OpenAPI v1 has no general outbound WhatsApp send endpoint or manual_reply toggle,
-        so campaign webhook triggers are the only general outbound mechanism. When unconfigured,
-        records a SKIPPED entry in KippsOutbox without raising.
+        so campaign webhook triggers are the only general outbound mechanism. Includes flat
+        top-level keys because Kipps webhook mapping does not support array indexing like
+        `template_params.0`. When unconfigured, records a SKIPPED entry in KippsOutbox without raising.
         """
         norm_phone = normalize_phone(phone)
         params = list(template_params or [])
@@ -1147,15 +1323,54 @@ class LiveKippsClient:
             return entry
 
         contact = self._get_local_contact(norm_phone)
+        quote_meta = self._get_latest_quote_campaign_fields(norm_phone)
+        resolved_first_name = (
+            first_name
+            or (params[0] if len(params) >= 1 and params[0] else None)
+            or (contact.name if contact and contact.name else None)
+            or "Customer"
+        )
+        resolved_quote_id = (
+            quote_id
+            if quote_id is not None
+            else (
+                params[1]
+                if len(params) >= 2 and params[1] and params[1] != "N/A"
+                else quote_meta["quote_id"]
+            )
+        )
+        resolved_status_summary = (
+            status_summary
+            if status_summary is not None
+            else (
+                params[2]
+                if len(params) >= 3 and params[2]
+                else (quote_meta["status_summary"] or text[:240])
+            )
+        )
         payload = self._build_campaign_contact_payload(
             norm_phone,
             contact,
             event_type="handoff_approval_update",
+            first_name=resolved_first_name,
             message=text,
             requires_template=True,
             template_name=template_name,
             template_params=params,
-            contact_name=contact.name if contact else None,
+            quote_id=resolved_quote_id,
+            status_summary=resolved_status_summary,
+            product_summary=(
+                product_summary
+                if product_summary is not None
+                else (quote_meta["product_summary"] or (contact.interested_product if contact else ""))
+            ),
+            grand_total_inr=(
+                grand_total_inr
+                if grand_total_inr is not None
+                else quote_meta["grand_total_inr"]
+            ),
+            pdf_url=pdf_url if pdf_url is not None else quote_meta["pdf_url"],
+            contact_name=(contact.name if contact and contact.name else resolved_first_name),
         )
         try:
             res = self._post_webhook(
@@ -1243,7 +1458,10 @@ class LiveKippsClient:
             norm_phone,
             target_stage,
             ["Needs Human Review"],
-            {"owner_brief": summary.owner_brief},
+            {
+                "owner_brief": summary.owner_brief,
+                "next_best_action": summary.next_best_action,
+            },
             "kipps",
         )
         self.db.commit()

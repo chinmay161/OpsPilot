@@ -35,6 +35,7 @@ from app.integrations.kipps_client import (
 from app.models.schemas import InboundMessageEvent, KippsContact, LeadStage
 from app.services.business_actions import BusinessActionsService
 from app.services.dashboard_service import (
+    PaymentVerificationRequiredError,
     _serialize_appointment,
     _serialize_quotation,
     get_dashboard_overview,
@@ -235,13 +236,15 @@ def _extract_kipps_webhook_event(payload: dict[str, Any]) -> InboundMessageEvent
 
 
 _OWNER_CMD_RE = re.compile(
-    r"^\s*(APPROVE|WON|LOST)\s+(\S+)(?:\s+(.*))?$",
+    r"^\s*(APPROVE|WON|MARK_WON|VERIFY_PAYMENT|LOST)\s+(\S+)(?:\s+(.*))?$",
     re.IGNORECASE | re.DOTALL,
 )
 
 _OWNER_CMD_STAGE: dict[str, LeadStage] = {
     "APPROVE": LeadStage.NEGOTIATION,
     "WON": LeadStage.WON,
+    "MARK_WON": LeadStage.WON,
+    "VERIFY_PAYMENT": LeadStage.WON,
     "LOST": LeadStage.LOST,
 }
 
@@ -283,6 +286,12 @@ def _try_handle_owner_command(
         }
 
     try:
+        is_won_cmd = target_stage == LeadStage.WON
+        payment_ref = (
+            (match.group(3) or "").strip() or None
+            if cmd in ("VERIFY_PAYMENT", "MARK_WON")
+            else None
+        )
         res = resolve_escalation(
             db=db,
             kipps_client=kipps_client,
@@ -290,6 +299,8 @@ def _try_handle_owner_command(
             resolution_note=note,
             next_stage=target_stage,
             settings=settings,
+            payment_verified=True if is_won_cmd else None,
+            payment_reference=payment_ref,
         )
     except (ValueError, LookupError) as exc:
         err_reply = f"Owner command failed for {target_raw}: {exc}"
@@ -671,6 +682,8 @@ def get_conversation_by_phone(
 class ResolveEscalationRequest(BaseModel):
     resolution_note: str = Field(default="Reviewed by owner")
     next_stage: LeadStage = LeadStage.NEGOTIATION
+    payment_verified: Optional[bool] = None
+    payment_reference: Optional[str] = None
 
 
 @router.get("/dashboard/overview")
@@ -703,8 +716,12 @@ def resolve_conversation_escalation(
                 resolution_note=payload.resolution_note,
                 next_stage=payload.next_stage,
                 settings=settings,
+                payment_verified=payload.payment_verified,
+                payment_reference=payload.payment_reference,
             )
         )
+    except PaymentVerificationRequiredError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except LookupError as exc:
