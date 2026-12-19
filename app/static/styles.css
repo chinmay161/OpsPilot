@@ -748,6 +748,7 @@ textarea:focus {
   border: 1px solid var(--border);
   max-width: 88%;
   word-break: break-word;
+  white-space: pre-wrap;
 }
 
 .chat-meta {

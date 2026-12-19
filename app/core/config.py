@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 from functools import lru_cache
+import hashlib
+import hmac
 from pathlib import Path
 import re
 from typing import Any, Literal, Optional, Union
@@ -34,6 +36,7 @@ class Settings(BaseSettings):
     KIPPS_VOICE_ENABLED: bool = False
     KIPPS_MAX_DAILY_LIVE_CALLS: int = 50
     OPSPILOT_API_KEY: str = ""
+    PUBLIC_BASE_URL: str = ""
     OWNER_PHONE: str = ""
     CORS_ORIGINS: str = "*"
     LLM_MODE: Literal["mock", "live"] = "mock"
@@ -131,6 +134,10 @@ class Settings(BaseSettings):
         return self.OPSPILOT_API_KEY.strip()
 
     @property
+    def public_base_url(self) -> str:
+        return self.PUBLIC_BASE_URL.strip().rstrip("/")
+
+    @property
     def cors_origins_list(self) -> list[str]:
         origins = [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
         return origins or ["*"]
@@ -195,6 +202,38 @@ class BusinessConfig(BaseModel):
 def get_settings() -> Settings:
     """Return cached application Settings."""
     return Settings()
+
+
+def sign_quotation_token(quote_id: str, secret: str) -> str:
+    """Return a short HMAC-SHA256 hex signature for a quotation PDF URL."""
+    return hmac.new(
+        secret.encode("utf-8"),
+        quote_id.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+
+
+def verify_quotation_token(quote_id: str, token: Optional[str], secret: str) -> bool:
+    """Constant-time check for a quotation PDF query token."""
+    provided = (token or "").strip()
+    if not provided or not secret:
+        return False
+    expected = sign_quotation_token(quote_id, secret)
+    return hmac.compare_digest(provided, expected)
+
+
+def build_quotation_pdf_url(quote_id: str, settings: Optional[Settings] = None) -> str:
+    """Build a relative or signed absolute public PDF URL for a quotation."""
+    cfg = settings or get_settings()
+    path = f"/api/v1/quotations/{quote_id}/pdf"
+    base = cfg.public_base_url
+    if not base:
+        return path
+    secret = cfg.opspilot_api_key
+    if secret:
+        token = sign_quotation_token(quote_id, secret)
+        return f"{base}{path}?token={token}"
+    return f"{base}{path}"
 
 
 def load_business_config(

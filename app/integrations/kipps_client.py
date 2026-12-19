@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import re
 from typing import Any, Optional, Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
@@ -320,6 +321,149 @@ class MockKippsClient:
         }
 
 
+_PLACEHOLDER_PHONE_DIGITS = frozenset({"919876543210", "9876543210"})
+_PLACEHOLDER_PHONE_STRINGS = frozenset(
+    {
+        "",
+        "unknown",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "placeholder",
+        "string",
+        "user",
+        "anonymous",
+    }
+)
+_PLACEHOLDER_NAMES = frozenset(
+    {"", "unknown", "customer", "user", "anonymous", "none", "null", "n/a", "na"}
+)
+
+
+def _digits_only(value: Any) -> str:
+    """Strip all non-digit characters from a phone string."""
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def _phones_match(raw_a: Any, raw_b: Any) -> bool:
+    """Return True if two phone strings match by exact digits or last 10 digits."""
+    d_a = _digits_only(raw_a)
+    d_b = _digits_only(raw_b)
+    if not d_a or not d_b:
+        return False
+    if d_a == d_b:
+        return True
+    if len(d_a) >= 10 and len(d_b) >= 10:
+        return d_a[-10:] == d_b[-10:]
+    return False
+
+
+def _search_phone_term(norm_phone: str) -> str:
+    """Use last 10 digits for Kipps search so both `+91...` and `91...` contacts match."""
+    digits = _digits_only(norm_phone)
+    if len(digits) >= 10:
+        return digits[-10:]
+    return digits or norm_phone
+
+
+def is_unresolved_phone(raw: Any) -> bool:
+    """Return True if raw phone is blank, non-phone placeholder text, or a dummy sample number."""
+    if not isinstance(raw, str):
+        return True
+    cleaned = raw.strip()
+    if cleaned.lower() in _PLACEHOLDER_PHONE_STRINGS:
+        return True
+    digits = _digits_only(cleaned)
+    if not digits:
+        return True
+    if digits in _PLACEHOLDER_PHONE_DIGITS:
+        return True
+    if len(digits) >= 10 and digits[-10:] == "9876543210":
+        return True
+    try:
+        norm = normalize_phone(cleaned)
+    except ValueError:
+        return True
+    return norm == "+919876543210"
+
+
+def _is_placeholder_name(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return True
+    return raw.strip().lower() in _PLACEHOLDER_NAMES
+
+
+def _extract_remote_full_name(item: dict[str, Any]) -> Optional[str]:
+    """Extract a clean full name from a Kipps contact or conversation dict."""
+    for key in ("profile_name", "sender_name", "contact_name", "name"):
+        val = item.get(key)
+        if isinstance(val, str) and not _is_placeholder_name(val):
+            return val.strip()
+    first = str(item.get("first_name") or "").strip()
+    last = str(item.get("last_name") or "").strip()
+    combined = " ".join(p for p in (first, last) if p).strip()
+    if combined and not _is_placeholder_name(combined):
+        return combined
+    contact_obj = item.get("contact")
+    if isinstance(contact_obj, dict):
+        return _extract_remote_full_name(contact_obj)
+    return None
+
+
+def _collect_conversation_texts(item: dict[str, Any]) -> list[str]:
+    """Collect candidate message text snippets from a Kipps conversation record."""
+    texts: list[str] = []
+    for key in ("last_user_message", "last_message", "text", "body", "message", "content"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            texts.append(val.strip())
+        elif isinstance(val, dict):
+            for nested_key in ("text", "body", "content", "message"):
+                nval = val.get(nested_key)
+                if isinstance(nval, str) and nval.strip():
+                    texts.append(nval.strip())
+    messages = item.get("messages")
+    if isinstance(messages, list):
+        for msg in messages[-10:]:
+            if isinstance(msg, dict):
+                role = str(msg.get("role") or msg.get("sender") or msg.get("type") or "").lower()
+                if role in ("assistant", "bot", "agent", "ai", "outbound"):
+                    continue
+                for mk in ("text", "body", "content", "message"):
+                    mv = msg.get(mk)
+                    if isinstance(mv, str) and mv.strip():
+                        texts.append(mv.strip())
+    return texts
+
+
+def _extract_sort_timestamp(item: dict[str, Any]) -> str:
+    """Return an ISO-like sortable timestamp string from a Kipps record, or empty string."""
+    for key in (
+        "last_user_message_at",
+        "last_message_at",
+        "updated_at",
+        "timestamp",
+        "created_at",
+    ):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_items_list(body: Any) -> list[dict[str, Any]]:
+    """Extract a list of dicts from paginated or wrapped Kipps API responses."""
+    if isinstance(body, list):
+        return [x for x in body if isinstance(x, dict)]
+    if isinstance(body, dict):
+        for key in ("results", "conversations", "data", "items"):
+            val = body.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+    return []
+
+
 def _is_valid_uuid(value: Optional[str]) -> bool:
     """Return True if value is a valid UUID string."""
     if not value:
@@ -438,6 +582,7 @@ class LiveKippsClient:
         self._owns_http_client = http_client is None
         self.http_client = http_client or httpx.Client(timeout=10.0)
         self._remote_checked_phones: set[str] = set()
+        self._remote_phone_formats: dict[str, str] = {}
 
     @property
     def base_url(self) -> str:
@@ -636,31 +781,109 @@ class LiveKippsClient:
         self, norm_phone: str, page_size: int = 10
     ) -> Optional[dict[str, Any]]:
         url = f"{self.base_url}/api/v1/contacts/contacts/"
+        search_term = _search_phone_term(norm_phone)
         resp = self._http_get(
             url,
-            params={"search": norm_phone, "page_size": page_size},
+            params={"search": search_term, "page_size": page_size},
         )
         self._remote_checked_phones.add(norm_phone)
         resp.raise_for_status()
-        body: Any = resp.json()
-        if isinstance(body, dict):
-            results = body.get("results") or []
-        elif isinstance(body, list):
-            results = body
-        else:
-            results = []
+        results = _extract_items_list(resp.json())
 
         for item in results:
-            if not isinstance(item, dict):
-                continue
             raw_item_phone = str(item.get("phone_number") or "").strip()
             if not raw_item_phone:
                 continue
-            try:
-                if normalize_phone(raw_item_phone) == norm_phone:
-                    return item
-            except ValueError:
-                continue
+            if _phones_match(raw_item_phone, norm_phone):
+                self._remote_phone_formats[norm_phone] = raw_item_phone
+                return item
+        return None
+
+    def resolve_recent_whatsapp_caller(
+        self, text: Optional[str] = None
+    ) -> Optional[tuple[str, Optional[str]]]:
+        """Resolve the real WhatsApp caller (phone, name) via read-only Kipps APIs.
+
+        Primary endpoint: GET /integrations/whatsapp-conversation-by-number/
+        Secondary fallback: GET /api/v1/contacts/contacts/
+        """
+        target_text = (text or "").strip().lower()
+
+        # 1. Try WhatsApp conversations endpoint first (matches message text when present)
+        conv_url = f"{self.base_url}/integrations/whatsapp-conversation-by-number/"
+        try:
+            resp = self._http_get(
+                conv_url,
+                params={"has_user_replied": True, "page": 1, "page_size": 20},
+            )
+            resp.raise_for_status()
+            items = _extract_items_list(resp.json())
+            candidates: list[tuple[bool, str, str, Optional[str]]] = []
+            for item in items:
+                contact_obj = item.get("contact") if isinstance(item.get("contact"), dict) else {}
+                raw_phone = None
+                for candidate_val in (
+                    item.get("phone_number"),
+                    item.get("phone"),
+                    item.get("from"),
+                    item.get("user_phone"),
+                    item.get("whatsapp_number"),
+                    item.get("wa_id"),
+                    contact_obj.get("phone_number"),
+                    contact_obj.get("phone"),
+                ):
+                    if isinstance(candidate_val, str) and not is_unresolved_phone(candidate_val):
+                        raw_phone = candidate_val.strip()
+                        break
+                if not raw_phone:
+                    continue
+                norm_phone = normalize_phone(raw_phone)
+                name = _extract_remote_full_name(item)
+                ts = _extract_sort_timestamp(item)
+                text_match = False
+                if target_text:
+                    for snippet in _collect_conversation_texts(item):
+                        sl = snippet.lower()
+                        if target_text == sl or target_text in sl or sl in target_text:
+                            text_match = True
+                            break
+                candidates.append((text_match, ts, norm_phone, name))
+
+            if candidates:
+                candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                _, _, best_phone, best_name = candidates[0]
+                return best_phone, best_name
+        except Exception as exc:
+            logger.warning(
+                "Kipps whatsapp-conversation-by-number fallback failed: %s", exc
+            )
+
+        # 2. Secondary fallback: most recently updated real WhatsApp contact
+        contacts_url = f"{self.base_url}/api/v1/contacts/contacts/"
+        try:
+            resp = self._http_get(contacts_url, params={"page_size": 20})
+            resp.raise_for_status()
+            items = _extract_items_list(resp.json())
+            contact_candidates: list[tuple[bool, str, str, Optional[str], str]] = []
+            for item in items:
+                raw_phone = item.get("phone_number")
+                if not isinstance(raw_phone, str) or is_unresolved_phone(raw_phone):
+                    continue
+                raw_clean = raw_phone.strip()
+                norm_phone = normalize_phone(raw_clean)
+                is_wa = str(item.get("source") or "").strip().upper() == "WHATSAPP"
+                ts = _extract_sort_timestamp(item)
+                name = _extract_remote_full_name(item)
+                contact_candidates.append((is_wa, ts, norm_phone, name, raw_clean))
+
+            if contact_candidates:
+                contact_candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                _, _, best_phone, best_name, raw_clean = contact_candidates[0]
+                self._remote_phone_formats[best_phone] = raw_clean
+                return best_phone, best_name
+        except Exception as exc:
+            logger.warning("Kipps contacts list caller fallback failed: %s", exc)
+
         return None
 
     def get_contact_by_phone(
@@ -686,7 +909,10 @@ class LiveKippsClient:
             return local_contact
 
     def _build_contact_rest_payload(
-        self, contact: KippsContact, assignee: Optional[str] = None
+        self,
+        contact: KippsContact,
+        assignee: Optional[str] = None,
+        phone_number_override: Optional[str] = None,
     ) -> dict[str, Any]:
         norm_phone = normalize_phone(contact.phone)
         first_name, last_name = _split_name(contact.name)
@@ -713,7 +939,7 @@ class LiveKippsClient:
             }
         )
         payload: dict[str, Any] = {
-            "phone_number": norm_phone,
+            "phone_number": (phone_number_override or "").strip() or norm_phone,
             "first_name": first_name,
             "last_name": last_name,
             "tags": dedup_tags,
@@ -744,12 +970,18 @@ class LiveKippsClient:
                 found = self._find_remote_contact_raw(norm_phone, page_size=5)
                 if found and _is_valid_uuid(found.get("id")):
                     remote_uuid = str(found["id"]).strip()
+                    remote_name = _extract_remote_full_name(found)
+                    if remote_name and _is_placeholder_name(contact.name):
+                        contact = contact.model_copy(update={"name": remote_name})
             except Exception as exc:
                 logger.warning(
                     "Kipps pre-sync lookup failed for %s: %s", norm_phone, exc
                 )
 
-        payload = self._build_contact_rest_payload(contact, assignee=assignee)
+        phone_override = self._remote_phone_formats.get(norm_phone)
+        payload = self._build_contact_rest_payload(
+            contact, assignee=assignee, phone_number_override=phone_override
+        )
         contacts_base = f"{self.base_url}/api/v1/contacts/contacts"
 
         try:
@@ -766,6 +998,15 @@ class LiveKippsClient:
                         found = None
                     if found and _is_valid_uuid(found.get("id")):
                         remote_uuid = str(found["id"]).strip()
+                        remote_name = _extract_remote_full_name(found)
+                        if remote_name and _is_placeholder_name(contact.name):
+                            contact = contact.model_copy(update={"name": remote_name})
+                        phone_override = self._remote_phone_formats.get(norm_phone)
+                        payload = self._build_contact_rest_payload(
+                            contact,
+                            assignee=assignee,
+                            phone_number_override=phone_override,
+                        )
                         resp = self._request_with_retry(
                             "PATCH", f"{contacts_base}/{remote_uuid}/", payload
                         )

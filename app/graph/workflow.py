@@ -19,7 +19,13 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import BusinessConfig, Settings, get_settings, load_business_config
+from app.core.config import (
+    BusinessConfig,
+    Settings,
+    build_quotation_pdf_url,
+    get_settings,
+    load_business_config,
+)
 from app.db.models import Conversation, ProcessedMessage, Quotation
 from app.db.session import normalize_phone
 from app.graph.state import OpsPilotState
@@ -133,6 +139,48 @@ _ACTION_HANDLER_GROUP: dict[str, str] = {
 
 _PHONE_LOCKS: dict[str, threading.Lock] = {}
 _PHONE_LOCKS_GUARD = threading.Lock()
+
+
+_BACKTICK_PDF_RE = re.compile(
+    r"`([^`\s]*/api/v1/quotations/[A-Za-z0-9_-]+/pdf(?:\?[^`\s)]*)?)`"
+)
+_MARKDOWN_LINK_PDF_RE = re.compile(
+    r"\[[^\]]*\]\(([^\s)]*/api/v1/quotations/[A-Za-z0-9_-]+/pdf(?:\?[^\s)]*)?)\)"
+)
+_QUOTATION_PDF_URL_RE = re.compile(
+    r"(?:https?://[^\s/]+)?/api/v1/quotations/([A-Za-z0-9_-]+)/pdf(?:\?[A-Za-z0-9_=&%-]*)?"
+)
+
+
+def _normalize_whatsapp_pdf_links(
+    reply_text: str,
+    action_res: dict[str, Any],
+    settings: Settings,
+) -> str:
+    """Ensure quotation PDF links are plain clickable signed URLs for WhatsApp."""
+    text = _MARKDOWN_LINK_PDF_RE.sub(r"\1", reply_text)
+    text = _BACKTICK_PDF_RE.sub(r"\1", text)
+    if not settings.public_base_url:
+        return text
+
+    text = _QUOTATION_PDF_URL_RE.sub(
+        lambda m: build_quotation_pdf_url(m.group(1), settings),
+        text,
+    )
+
+    quote_ids: list[str] = []
+    for candidate in (action_res, action_res.get("secondary_action_result")):
+        if isinstance(candidate, dict) and candidate.get("quote_id"):
+            qid = str(candidate["quote_id"]).strip()
+            if qid and qid not in quote_ids:
+                quote_ids.append(qid)
+
+    for qid in quote_ids:
+        signed_url = build_quotation_pdf_url(qid, settings)
+        if signed_url not in text:
+            text = f"{text}\n\n{signed_url}" if text else signed_url
+
+    return text
 
 
 def _get_phone_lock(norm_phone: str) -> threading.Lock:
@@ -695,6 +743,9 @@ def build_opspilot_graph(
                         requested_discount_pct=req_discount,
                     )
                     res = _to_json_safe(quote)
+                    res["pdf_url"] = build_quotation_pdf_url(
+                        quote["quote_id"], cfg_settings
+                    )
                     actions_taken.append(f"quotation_generated:{quote['quote_id']}")
                     if quote.get("requires_approval"):
                         escalated = True
@@ -1151,6 +1202,7 @@ def build_opspilot_graph(
             "Do NOT output markdown tables, # headings, or raw JSON.\n"
             "Strict grounding: use ONLY exact INR amounts, GST figures, quote IDs, stock counts, dispatch days, "
             "slots, order IDs, and links from the Business action result JSON. Never invent numbers or SKUs.\n"
+            "When sharing a pdf_url, output it as a plain standalone URL with NO backticks and NO markdown brackets.\n"
             "If in_stock is false, clearly state available_stock, backorder_qty, and estimated_dispatch_days.\n"
             "If status is slot_unavailable, politely ask the customer to choose from available_slots.\n"
             "If Escalated is true, politely inform the customer in their language that a specialist/manager "
@@ -1172,6 +1224,7 @@ def build_opspilot_graph(
         reply_text = llm.complete_text(system_prompt, user_prompt).strip()
         # Normalize Markdown **bold** to WhatsApp single-asterisk *bold*
         reply_text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", reply_text)
+        reply_text = _normalize_whatsapp_pdf_links(reply_text, action_res, cfg_settings)
         trace = _append_trace(
             state,
             "compose_reply",

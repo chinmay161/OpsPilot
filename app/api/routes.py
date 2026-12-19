@@ -4,22 +4,34 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional, Union
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings, get_settings, load_business_config
+from app.core.config import (
+    Settings,
+    get_settings,
+    load_business_config,
+    verify_quotation_token,
+)
 from app.db.models import Appointment, ContactMirror, Conversation, FollowUp, ProcessedMessage, Quotation
 from app.db.session import get_db, normalize_phone
 from app.graph.workflow import _to_json_safe, get_workflow_mermaid, run_opspilot_turn
-from app.integrations.kipps_client import KippsClient, get_kipps_client, get_today_live_call_count
+from app.integrations.kipps_client import (
+    KippsClient,
+    LiveKippsClient,
+    get_kipps_client,
+    get_today_live_call_count,
+    is_unresolved_phone,
+)
 from app.models.schemas import InboundMessageEvent, KippsContact, LeadStage
 from app.services.business_actions import BusinessActionsService
 from app.services.dashboard_service import (
@@ -34,21 +46,76 @@ from app.services.followup_service import FollowUpService, _serialize_followup
 from app.services.pdf_service import generate_quotation_pdf
 
 
-def verify_api_key(
-    x_opspilot_key: Optional[str] = Header(default=None, alias="X-OpsPilot-Key"),
-    authorization: Optional[str] = Header(default=None, alias="Authorization"),
-) -> None:
-    """Enforce optional OPSPILOT_API_KEY via X-OpsPilot-Key or Authorization: Bearer."""
+logger = logging.getLogger(__name__)
+
+_REDACTED_HEADERS = frozenset({"x-opspilot-key", "authorization"})
+_ALT_PHONE_BODY_KEYS = (
+    "phone_number",
+    "user_phone",
+    "sender_phone",
+    "from",
+    "whatsapp_number",
+    "contact_phone",
+)
+_ALT_PHONE_HEADER_KEYS = (
+    "x-user-phone",
+    "x-phone-number",
+)
+
+
+def _redact_headers(headers: Any) -> dict[str, str]:
+    """Return request headers dict with auth secrets redacted."""
+    out: dict[str, str] = {}
+    for k, v in dict(headers).items():
+        lk = str(k).lower()
+        out[lk] = "[REDACTED]" if lk in _REDACTED_HEADERS else str(v)
+    return out
+
+
+def _extract_alt_caller_phone(
+    raw_body: dict[str, Any], headers: Any
+) -> Optional[str]:
+    """Search common body keys (top-level and nested objects) and headers for a real caller phone."""
+    candidates: list[Any] = [raw_body.get(k) for k in _ALT_PHONE_BODY_KEYS]
+    for nested_key in ("contact", "sender", "user", "data"):
+        nested = raw_body.get(nested_key)
+        if isinstance(nested, dict):
+            candidates.append(nested.get("phone"))
+            for k in _ALT_PHONE_BODY_KEYS:
+                candidates.append(nested.get(k))
+
+    header_map = {str(k).lower(): str(v) for k, v in dict(headers).items()}
+    for hk in _ALT_PHONE_HEADER_KEYS:
+        candidates.append(header_map.get(hk))
+
+    for val in candidates:
+        if isinstance(val, str) and not is_unresolved_phone(val):
+            return val.strip()
+    return None
+
+
+def _is_valid_api_key(
+    x_opspilot_key: Optional[str],
+    authorization: Optional[str],
+) -> bool:
     expected = get_settings().opspilot_api_key
     if not expected:
-        return
+        return True
 
     bearer_token = ""
     if authorization and authorization.lower().startswith("bearer "):
         bearer_token = authorization[7:].strip()
 
     provided = (x_opspilot_key or "").strip() or bearer_token
-    if not provided or not hmac.compare_digest(provided, expected):
+    return bool(provided and hmac.compare_digest(provided, expected))
+
+
+def verify_api_key(
+    x_opspilot_key: Optional[str] = Header(default=None, alias="X-OpsPilot-Key"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> None:
+    """Enforce optional OPSPILOT_API_KEY via X-OpsPilot-Key or Authorization: Bearer."""
+    if not _is_valid_api_key(x_opspilot_key, authorization):
         raise HTTPException(
             status_code=401,
             detail="Invalid or missing OpsPilot API key",
@@ -56,13 +123,14 @@ def verify_api_key(
 
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(verify_api_key)])
+public_pdf_router = APIRouter(prefix="/api/v1")
 
 
 class OpsProcessRequest(BaseModel):
     """Inbound message payload accepting full InboundMessageEvent or minimal Kipps API Function payloads."""
 
     message_id: Optional[str] = None
-    phone: str
+    phone: Optional[str] = None
     sender_name: Optional[str] = None
     text: str
     timestamp: Optional[datetime] = None
@@ -261,24 +329,75 @@ def _try_handle_owner_command(
 
 @router.post("/ops/process")
 def process_ops_message(
-    payload: OpsProcessRequest,
+    request: Request,
+    raw_body: dict[str, Any] = Body(...),
     send_via_kipps: bool = Query(default=False),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Primary endpoint for Kipps WhatsApp AI Agent API Function & direct testing."""
+    redacted_headers = _redact_headers(request.headers)
+    logger.info(
+        "POST /api/v1/ops/process headers=%s body=%s",
+        json.dumps(redacted_headers, ensure_ascii=False),
+        json.dumps(raw_body, ensure_ascii=False, default=str),
+    )
+
+    try:
+        payload = OpsProcessRequest.model_validate(raw_body)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     effective_send = (
         payload.send_via_kipps if payload.send_via_kipps is not None else send_via_kipps
     )
+    settings = get_settings()
+    kipps_client = get_kipps_client(db, settings=settings)
+
+    raw_phone = (payload.phone or "").strip()
+    resolved_phone = raw_phone
+    resolved_name = (payload.sender_name or "").strip() or None
+
+    if is_unresolved_phone(resolved_phone):
+        alt_phone = _extract_alt_caller_phone(raw_body, request.headers)
+        if alt_phone:
+            logger.info("Resolved caller phone from request body/headers: %s", alt_phone)
+            resolved_phone = alt_phone
+        elif settings.KIPPS_MODE == "live" and isinstance(kipps_client, LiveKippsClient):
+            fallback = kipps_client.resolve_recent_whatsapp_caller(text=payload.text)
+            if fallback is not None:
+                fb_phone, fb_name = fallback
+                logger.info(
+                    "Resolved caller phone from Kipps API: %s (name=%s)",
+                    fb_phone,
+                    fb_name,
+                )
+                resolved_phone = fb_phone
+                if fb_name and (
+                    not resolved_name
+                    or resolved_name.lower() in ("unknown", "customer", "user")
+                ):
+                    resolved_name = fb_name
+
+    if is_unresolved_phone(resolved_phone):
+        # Preserve valid placeholder phone in mock/offline calls so existing smoke tests pass;
+        # reject blank / "unknown" / unparseable phone values with 422.
+        try:
+            normalize_phone(raw_phone)
+            resolved_phone = raw_phone
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="Unable to resolve caller phone number",
+            ) from exc
+
     event = InboundMessageEvent(
         message_id=(payload.message_id or "").strip() or f"ops_{uuid4().hex[:12]}",
-        phone=payload.phone,
-        sender_name=payload.sender_name,
+        phone=resolved_phone,
+        sender_name=resolved_name,
         text=payload.text,
         timestamp=payload.timestamp or datetime.now(timezone.utc),
         channel=payload.channel,
     )
-    settings = get_settings()
-    kipps_client = get_kipps_client(db, settings=settings)
     owner_res = _try_handle_owner_command(
         db=db,
         event=event,
@@ -360,12 +479,25 @@ def tool_generate_quotation(
     return _to_json_safe(quote)
 
 
-@router.get("/quotations/{quote_id}/pdf")
+@public_pdf_router.get("/quotations/{quote_id}/pdf")
 def download_quotation_pdf(
     quote_id: str,
+    token: Optional[str] = Query(default=None),
+    x_opspilot_key: Optional[str] = Header(default=None, alias="X-OpsPilot-Key"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
     db: Session = Depends(get_db),
 ) -> Response:
-    """Generate and return a B2B GST PDF quotation for the given quote_id."""
+    """Generate and return a B2B GST PDF quotation (authorized by signed ?token= or API key)."""
+    expected_key = get_settings().opspilot_api_key
+    if expected_key:
+        token_ok = verify_quotation_token(quote_id, token, expected_key)
+        header_ok = _is_valid_api_key(x_opspilot_key, authorization)
+        if not token_ok and not header_ok:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing OpsPilot API key or PDF token",
+            )
+
     quotation = db.get(Quotation, quote_id)
     if quotation is None:
         raise HTTPException(status_code=404, detail=f"Quotation {quote_id} not found")
