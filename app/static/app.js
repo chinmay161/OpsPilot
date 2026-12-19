@@ -676,6 +676,17 @@ async function triggerVoiceOutcome(phone, outcome) {
 }
 
 async function resolveLeadEscalation(phone, nextStage) {
+  if (state.resolvingEscalation) return;
+  const actionButtons = [
+    document.getElementById("btn-resolve-neg"),
+    document.getElementById("btn-resolve-won"),
+    document.getElementById("btn-resolve-lost"),
+  ].filter(Boolean);
+  state.resolvingEscalation = true;
+  actionButtons.forEach((btn) => {
+    btn.disabled = true;
+  });
+
   const noteInput = document.getElementById("resolve-note-input");
   const note = (noteInput?.value || "").trim() || `Approved to ${nextStage}`;
   try {
@@ -683,10 +694,19 @@ async function resolveLeadEscalation(phone, nextStage) {
       method: "POST",
       body: JSON.stringify({ resolution_note: note, next_stage: nextStage }),
     });
-    showToast(`Escalation resolved -> ${res.stage}`, "ok");
+    if (res.duplicate_ignored) {
+      showToast(`Already resolved -> ${res.stage}`, "ok");
+    } else {
+      showToast(`Escalation resolved -> ${res.stage}`, "ok");
+    }
     await refreshDashboard(res.phone || phone);
   } catch (err) {
     showToast(err.message, "error");
+    actionButtons.forEach((btn) => {
+      if (document.body.contains(btn)) btn.disabled = false;
+    });
+  } finally {
+    state.resolvingEscalation = false;
   }
 }
 

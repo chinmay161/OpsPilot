@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     KIPPS_FOLLOWUP_WEBHOOK_URL: str = ""
     KIPPS_VOICE_WEBHOOK_URL: str = ""
     KIPPS_HANDOFF_WEBHOOK_URL: str = ""
+    KIPPS_HANDOFF_CAMPAIGN_WEBHOOK_URL: str = ""
     KIPPS_DEFAULT_ASSIGNEE_ID: str = ""
     KIPPS_VOICE_ENABLED: bool = False
     KIPPS_MAX_DAILY_LIVE_CALLS: int = 50

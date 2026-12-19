@@ -1105,6 +1105,110 @@ class LiveKippsClient:
             payload,
         )
 
+    def send_handoff_campaign_update(
+        self,
+        phone: str,
+        text: str,
+        template_name: str = "opspilot_order_escalation_update",
+        template_params: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Dispatch an owner approval/escalation update via KIPPS_HANDOFF_CAMPAIGN_WEBHOOK_URL.
+
+        Kipps OpenAPI v1 has no general outbound WhatsApp send endpoint or manual_reply toggle,
+        so campaign webhook triggers are the only general outbound mechanism. When unconfigured,
+        records a SKIPPED entry in KippsOutbox without raising.
+        """
+        norm_phone = normalize_phone(phone)
+        params = list(template_params or [])
+        campaign_url = (self.settings.KIPPS_HANDOFF_CAMPAIGN_WEBHOOK_URL or "").strip()
+
+        if not campaign_url:
+            reason = "KIPPS_HANDOFF_CAMPAIGN_WEBHOOK_URL not configured"
+            entry: dict[str, Any] = {
+                "channel": "whatsapp",
+                "phone": norm_phone,
+                "text": text,
+                "requires_template": True,
+                "template_name": template_name,
+                "template_params": params,
+                "status": "SKIPPED",
+                "reason": reason,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            self.db.add(
+                KippsOutbox(
+                    mode="live",
+                    channel="whatsapp",
+                    phone=norm_phone,
+                    payload_json=json.dumps(entry, ensure_ascii=False),
+                )
+            )
+            self.db.commit()
+            return entry
+
+        contact = self._get_local_contact(norm_phone)
+        payload = self._build_campaign_contact_payload(
+            norm_phone,
+            contact,
+            event_type="handoff_approval_update",
+            message=text,
+            requires_template=True,
+            template_name=template_name,
+            template_params=params,
+            contact_name=contact.name if contact else None,
+        )
+        try:
+            res = self._post_webhook(
+                campaign_url,
+                "handoff_approval_whatsapp",
+                norm_phone,
+                payload,
+            )
+        except (httpx.HTTPError, ValueError, CreditLimitExceededError, RuntimeError) as exc:
+            err_entry: dict[str, Any] = {
+                "channel": "whatsapp",
+                "phone": norm_phone,
+                "text": text,
+                "requires_template": True,
+                "template_name": template_name,
+                "template_params": params,
+                "status": "FAILED",
+                "reason": str(exc),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            self.db.add(
+                KippsOutbox(
+                    mode="live",
+                    channel="whatsapp",
+                    phone=norm_phone,
+                    payload_json=json.dumps(err_entry, ensure_ascii=False),
+                )
+            )
+            self.db.commit()
+            return err_entry
+
+        sent_entry: dict[str, Any] = {
+            "channel": "whatsapp",
+            "phone": norm_phone,
+            "text": text,
+            "requires_template": True,
+            "template_name": template_name,
+            "template_params": params,
+            "status": "SENT",
+            "http_status": res.get("http_status"),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        self.db.add(
+            KippsOutbox(
+                mode="live",
+                channel="whatsapp",
+                phone=norm_phone,
+                payload_json=json.dumps(sent_entry, ensure_ascii=False),
+            )
+        )
+        self.db.commit()
+        return {**res, "status": "SENT", "template_name": template_name, "template_params": params}
+
     def trigger_voice_call(
         self, phone: str, script_context: dict[str, Any]
     ) -> dict[str, Any]:

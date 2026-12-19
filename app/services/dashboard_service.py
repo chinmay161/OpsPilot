@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import json
 import logging
 from typing import Any, Optional
@@ -10,7 +11,12 @@ import httpx
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings, get_settings, load_business_config
+from app.core.config import (
+    Settings,
+    build_quotation_pdf_url,
+    get_settings,
+    load_business_config,
+)
 from app.db.models import (
     Appointment,
     ContactMirror,
@@ -26,6 +32,7 @@ from app.graph.workflow import _to_json_safe, run_opspilot_turn
 from app.integrations.kipps_client import (
     CreditLimitExceededError,
     KippsClient,
+    LiveKippsClient,
     MockKippsClient,
     get_kipps_client,
     get_today_live_call_count,
@@ -345,14 +352,39 @@ def get_dashboard_overview(
     }
 
 
+def _format_inr_amount(value: Any) -> str:
+    """Format a numeric INR value using Indian comma grouping (e.g. 2,50,000)."""
+    dec = Decimal(str(value or 0)).quantize(Decimal("0.01"))
+    sign = "-" if dec < 0 else ""
+    dec = abs(dec)
+    whole_str, frac_str = f"{dec:.2f}".split(".")
+    if len(whole_str) > 3:
+        tail = whole_str[-3:]
+        head = whole_str[:-3]
+        groups: list[str] = []
+        while len(head) > 2:
+            groups.append(head[-2:])
+            head = head[:-2]
+        if head:
+            groups.append(head)
+        whole_fmt = ",".join(reversed(groups)) + "," + tail
+    else:
+        whole_fmt = whole_str
+    if frac_str == "00":
+        return f"{sign}{whole_fmt}"
+    return f"{sign}{whole_fmt}.{frac_str}"
+
+
 def resolve_escalation(
     db: Session,
     kipps_client: KippsClient,
     phone: str,
     resolution_note: str,
     next_stage: LeadStage = LeadStage.NEGOTIATION,
+    settings: Optional[Settings] = None,
 ) -> dict[str, Any]:
-    """Resolve an escalated conversation, update CRM safely, and cancel pending follow-ups on WON/LOST."""
+    """Resolve an escalated conversation, approve pending quotations, notify customer, and stay idempotent."""
+    cfg = settings or get_settings()
     norm_phone = normalize_phone(phone)
     conv = db.scalar(
         select(Conversation)
@@ -365,7 +397,62 @@ def resolve_escalation(
         raise LookupError(f"Conversation or contact not found for {norm_phone}")
 
     note = (resolution_note or "").strip() or "Reviewed by owner"
+    audit_text = f"[Owner Resolution -> {next_stage.value}] {note}"
+
+    # Idempotency guard: if already non-escalated at the same stage with identical latest audit log, no-op.
+    if conv is not None and not conv.escalated and conv.stage == next_stage.value:
+        existing_msgs = _safe_json_loads(conv.messages_json, [])
+        if isinstance(existing_msgs, list):
+            latest_audit = next(
+                (
+                    m
+                    for m in reversed(existing_msgs)
+                    if isinstance(m, dict)
+                    and m.get("role") == "system"
+                    and m.get("author") == "owner"
+                ),
+                None,
+            )
+            if latest_audit is not None and latest_audit.get("text") == audit_text:
+                existing_contact = (
+                    KippsContact.model_validate_json(mirror.data_json)
+                    if mirror is not None
+                    else None
+                )
+                return {
+                    "phone": norm_phone,
+                    "stage": next_stage.value,
+                    "escalated": False,
+                    "resolution_note": note,
+                    "cancelled_followups": 0,
+                    "customer_notified": False,
+                    "duplicate_ignored": True,
+                    "approved_quote_id": None,
+                    "notification_status": "SKIPPED_DUPLICATE",
+                    "sync_warning": None,
+                    "contact": (
+                        existing_contact.model_dump(mode="json")
+                        if existing_contact
+                        else None
+                    ),
+                }
+
     now_iso = utcnow().isoformat()
+
+    # Promote latest PENDING_APPROVAL quotation to ISSUED on owner approval
+    approved_quote: Optional[Quotation] = None
+    if next_stage in (LeadStage.NEGOTIATION, LeadStage.WON):
+        pending_quote = db.scalar(
+            select(Quotation)
+            .where(
+                Quotation.phone == norm_phone,
+                Quotation.status == "PENDING_APPROVAL",
+            )
+            .order_by(Quotation.created_at.desc())
+        )
+        if pending_quote is not None:
+            pending_quote.status = "ISSUED"
+            approved_quote = pending_quote
 
     if conv is not None:
         conv.escalated = False
@@ -378,7 +465,7 @@ def resolve_escalation(
             {
                 "role": "system",
                 "author": "owner",
-                "text": f"[Owner Resolution -> {next_stage.value}] {note}",
+                "text": audit_text,
                 "timestamp": now_iso,
             }
         )
@@ -387,12 +474,15 @@ def resolve_escalation(
         trace = _safe_json_loads(conv.trace_json, [])
         if not isinstance(trace, list):
             trace = []
+        detail_str = f"Resolved escalation to {next_stage.value}: {note}"
+        if approved_quote is not None:
+            detail_str += f" (quote {approved_quote.quote_id} -> ISSUED)"
         trace.append(
             {
                 "node": "owner_resolution",
                 "status": "ok",
                 "duration_ms": 0.0,
-                "detail": f"Resolved escalation to {next_stage.value}: {note}",
+                "detail": detail_str,
             }
         )
         conv.trace_json = json.dumps(trace, ensure_ascii=False)
@@ -408,12 +498,19 @@ def resolve_escalation(
             actions = list(summary_data.get("actions_taken") or [])
             if "owner_resolved" not in actions:
                 actions.append("owner_resolved")
+            if approved_quote is not None:
+                approved_tag = f"quote_approved:{approved_quote.quote_id}"
+                if approved_tag not in actions:
+                    actions.append(approved_tag)
             summary_data["actions_taken"] = actions
         else:
+            actions = ["owner_resolved"]
+            if approved_quote is not None:
+                actions.append(f"quote_approved:{approved_quote.quote_id}")
             summary_data = ConversationSummary(
                 intent=Intent.GENERAL_SUPPORT,
                 current_stage=next_stage,
-                actions_taken=["owner_resolved"],
+                actions_taken=actions,
                 next_best_action=f"Stage updated to {next_stage.value} by owner.",
                 owner_brief=f"Owner resolution ({next_stage.value}): {note}",
             ).model_dump(mode="json")
@@ -447,6 +544,15 @@ def resolve_escalation(
         )
 
     lang = (conv.language if conv is not None else "en") or "en"
+    pdf_url: Optional[str] = None
+    if approved_quote is not None:
+        pdf_url = build_quotation_pdf_url(approved_quote.quote_id, cfg)
+        disc_val = f"{approved_quote.discount_pct:g}"
+        total_fmt = _format_inr_amount(approved_quote.total_inr)
+    else:
+        disc_val = ""
+        total_fmt = ""
+
     if next_stage == LeadStage.WON:
         if lang == "hi":
             customer_msg = f"धन्यवाद! आपका ऑर्डर और भुगतान ({note}) सत्यापित एवं कन्फर्म हो गया है। हमारी टीम शीघ्र ही डिस्पैच विवरण साझा करेगी।"
@@ -461,6 +567,31 @@ def resolve_escalation(
             customer_msg = f"संपर्क साधल्याबद्दल धन्यवाद. आम्ही ही चौकशी सध्या बंद केली आहे ({note}). गरज भासल्यास कधीही मेसेज करा."
         else:
             customer_msg = f"Thank you for reaching out. We have closed this enquiry for now ({note}). Feel free to message anytime."
+    elif approved_quote is not None and pdf_url:
+        if lang == "hi":
+            customer_msg = (
+                f"अच्छी खबर! आपका कोटेशन *{approved_quote.quote_id}* ({disc_val}% डिस्काउंट) स्वीकृत हो गया है।\n"
+                f"कुल राशि: ₹{total_fmt} (18% GST सहित)\n"
+                f"PDF डाउनलोड: {pdf_url}\n"
+                f"नोट: {note}\n\n"
+                "क्या आप ऑर्डर कन्फर्म करना चाहेंगे? आगे बढ़ने के लिए *Yes, confirm* लिखकर भेजें।"
+            )
+        elif lang == "mr":
+            customer_msg = (
+                f"आनंदाची बातमी! तुमचे कोटेशन *{approved_quote.quote_id}* ({disc_val}% सवलत) मंजूर झाले आहे.\n"
+                f"एकूण रक्कम: ₹{total_fmt} (18% GST सह)\n"
+                f"PDF डाउनलोड: {pdf_url}\n"
+                f"टीप: {note}\n\n"
+                "तुम्हाला ऑर्डर कन्फर्म करायची आहे का? पुढे जाण्यासाठी *Yes, confirm* रिप्लाय करा."
+            )
+        else:
+            customer_msg = (
+                f"Great news! Your quotation *{approved_quote.quote_id}* ({disc_val}% discount) has been approved.\n"
+                f"Grand Total: ₹{total_fmt} (incl. 18% GST)\n"
+                f"Download PDF: {pdf_url}\n"
+                f"Note: {note}\n\n"
+                "Would you like to confirm the order? Reply *Yes, confirm* to proceed."
+            )
     else:
         if lang == "hi":
             customer_msg = f"हमारी टीम से अपडेट: {note}। आगे बढ़ने के लिए कृपया बताएं।"
@@ -469,19 +600,57 @@ def resolve_escalation(
         else:
             customer_msg = f"Update from our team: {note}. Please let us know if you would like to proceed!"
 
+    customer_name = (
+        (updated_contact.name if updated_contact and updated_contact.name else None)
+        or "Customer"
+    )
+    quote_id_param = approved_quote.quote_id if approved_quote is not None else "N/A"
+    status_summary = (
+        f"Approved {disc_val}% discount, total INR {total_fmt}"
+        if approved_quote is not None
+        else f"Stage updated to {next_stage.value}: {note}"
+    )
+    template_name = "opspilot_order_escalation_update"
+    template_params = [customer_name, quote_id_param, status_summary]
+
     customer_notified = False
+    notification_status = "SKIPPED"
     try:
-        kipps_client.send_whatsapp_message(norm_phone, customer_msg)
-        customer_notified = True
+        if isinstance(kipps_client, LiveKippsClient):
+            notify_res = kipps_client.send_handoff_campaign_update(
+                norm_phone,
+                customer_msg,
+                template_name=template_name,
+                template_params=template_params,
+            )
+            notification_status = str(notify_res.get("status") or "SKIPPED").upper()
+            customer_notified = notification_status == "SENT"
+            if not customer_notified and notify_res.get("reason"):
+                reason_str = str(notify_res["reason"])
+                sync_warning = (
+                    f"{sync_warning}; notify:{reason_str}".strip("; ")
+                    if sync_warning
+                    else reason_str
+                )
+        else:
+            kipps_client.send_whatsapp_message(
+                norm_phone,
+                customer_msg,
+                template_name=template_name,
+                requires_template=True,
+            )
+            customer_notified = True
+            notification_status = "MOCK_SENT"
     except (httpx.HTTPError, ValueError, CreditLimitExceededError, RuntimeError) as exc:
         logger.warning(
             "Customer notification failed during resolve_escalation for %s: %s",
             norm_phone,
             exc,
         )
+        notification_status = "FAILED"
         sync_warning = f"{sync_warning}; notify:{exc}".strip("; ") if sync_warning else str(exc)
 
-    if customer_notified and conv is not None:
+    if conv is not None:
         msgs = _safe_json_loads(conv.messages_json, [])
         if not isinstance(msgs, list):
             msgs = []
@@ -490,6 +659,7 @@ def resolve_escalation(
                 "role": "assistant",
                 "author": "owner_resolution",
                 "text": customer_msg,
+                "delivery_status": notification_status,
                 "timestamp": utcnow().isoformat(),
             }
         )
@@ -503,6 +673,12 @@ def resolve_escalation(
         "resolution_note": note,
         "cancelled_followups": cancelled_count,
         "customer_notified": customer_notified,
+        "duplicate_ignored": False,
+        "approved_quote_id": approved_quote.quote_id if approved_quote is not None else None,
+        "pdf_url": pdf_url,
+        "notification_status": notification_status,
+        "template_name": template_name,
+        "template_params": template_params,
         "sync_warning": sync_warning,
         "contact": updated_contact.model_dump(mode="json") if updated_contact else None,
     }

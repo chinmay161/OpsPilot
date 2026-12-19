@@ -289,6 +289,7 @@ def _try_handle_owner_command(
             phone=target_raw,
             resolution_note=note,
             next_stage=target_stage,
+            settings=settings,
         )
     except (ValueError, LookupError) as exc:
         err_reply = f"Owner command failed for {target_raw}: {exc}"
@@ -701,6 +702,7 @@ def resolve_conversation_escalation(
                 phone=phone,
                 resolution_note=payload.resolution_note,
                 next_stage=payload.next_stage,
+                settings=settings,
             )
         )
     except ValueError as exc:
