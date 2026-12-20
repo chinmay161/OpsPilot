@@ -31,11 +31,14 @@ from app.db.session import normalize_phone
 from app.graph.workflow import _to_json_safe, run_opspilot_turn
 from app.integrations.kipps_client import (
     CreditLimitExceededError,
+    ESCALATION_UPDATE_TEMPLATE_NAME,
     KippsClient,
     LiveKippsClient,
     MockKippsClient,
     get_kipps_client,
     get_today_live_call_count,
+    render_escalation_template_text,
+    sanitize_template_param,
 )
 from app.models.schemas import (
     ConversationSummary,
@@ -617,7 +620,7 @@ def resolve_escalation(
     pdf_url: Optional[str] = None
     if approved_quote is not None:
         pdf_url = build_quotation_pdf_url(approved_quote.quote_id, cfg)
-        disc_val = f"{approved_quote.discount_pct:g}"
+        disc_val = f"{float(approved_quote.discount_pct):g}"
         total_fmt = _format_inr_amount(approved_quote.total_inr)
     else:
         disc_val = ""
@@ -685,17 +688,40 @@ def resolve_escalation(
     if not product_summary and updated_contact and updated_contact.interested_product:
         product_summary = str(updated_contact.interested_product)
 
-    status_summary = (
-        f"Payment verified ({next_stage.value}){ref_suffix}: {note}"
-        if next_stage == LeadStage.WON
-        else (
-            f"Approved {disc_val}% discount, total INR {total_fmt}"
-            if approved_quote is not None
-            else f"Stage updated to {next_stage.value}: {note}"
-        )
+    is_live_campaign = isinstance(kipps_client, LiveKippsClient) and bool(
+        (cfg.KIPPS_HANDOFF_CAMPAIGN_WEBHOOK_URL or "").strip()
     )
-    template_name = "opspilot_order_escalation_update"
-    template_params = [customer_name, quote_id_param, status_summary]
+
+    if next_stage == LeadStage.WON:
+        raw_status_summary = f"Payment verified ({next_stage.value}){ref_suffix}: {note}. Thank you for your order!"
+    elif approved_quote is not None and pdf_url and is_live_campaign:
+        raw_status_summary = (
+            f"Approved {disc_val}% discount (Total INR {total_fmt}). "
+            f"PDF: {pdf_url} — reply YES to confirm."
+        )
+    elif approved_quote is not None and is_live_campaign:
+        raw_status_summary = (
+            f"Approved {disc_val}% discount (Total INR {total_fmt}) — reply YES to confirm."
+        )
+    elif approved_quote is not None:
+        raw_status_summary = f"Approved {disc_val}% discount, total INR {total_fmt}"
+    else:
+        raw_status_summary = f"Stage updated to {next_stage.value}: {note}"
+
+    status_summary = sanitize_template_param(raw_status_summary)
+    template_name = ESCALATION_UPDATE_TEMPLATE_NAME
+    template_params = [
+        sanitize_template_param(customer_name, fallback="Customer"),
+        sanitize_template_param(quote_id_param, fallback="N/A"),
+        status_summary,
+    ]
+    transcript_msg = (
+        render_escalation_template_text(
+            template_params[0], template_params[1], template_params[2]
+        )
+        if is_live_campaign
+        else customer_msg
+    )
 
     customer_notified = False
     notification_status = "SKIPPED"
@@ -703,16 +729,18 @@ def resolve_escalation(
         if isinstance(kipps_client, LiveKippsClient):
             notify_res = kipps_client.send_handoff_campaign_update(
                 norm_phone,
-                customer_msg,
+                transcript_msg,
                 template_name=template_name,
                 template_params=template_params,
-                first_name=customer_name,
+                first_name=template_params[0],
                 quote_id=approved_quote.quote_id if approved_quote is not None else "",
                 status_summary=status_summary,
                 product_summary=product_summary,
                 grand_total_inr=total_fmt,
                 pdf_url=pdf_url or "",
             )
+            if is_live_campaign and notify_res.get("rendered_text"):
+                transcript_msg = str(notify_res["rendered_text"])
             notification_status = str(notify_res.get("status") or "SKIPPED").upper()
             customer_notified = notification_status == "SENT"
             if not customer_notified and notify_res.get("reason"):
@@ -748,7 +776,7 @@ def resolve_escalation(
             {
                 "role": "assistant",
                 "author": "owner_resolution",
-                "text": customer_msg,
+                "text": transcript_msg,
                 "delivery_status": notification_status,
                 "timestamp": utcnow().isoformat(),
             }

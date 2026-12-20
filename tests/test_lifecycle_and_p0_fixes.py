@@ -709,3 +709,227 @@ def test_dashboard_ui_has_verify_payment_and_mark_won_control() -> None:
     assert "payment-ref-input" in js
     assert "Verify Payment &amp; Mark Won" in js
     assert "bodyPayload.payment_verified = true" in js
+
+
+def test_fresh_quote_does_not_inherit_stale_discount_from_history(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(DATABASE_URL="sqlite:///:memory:", KIPPS_MODE="mock", LLM_MODE="mock")
+    llm = LLMClient(settings=settings)
+    kipps = MockKippsClient(db_session, settings=settings)
+
+    # Turn 1: explicit 18% discount request -> enters history and escalates
+    t1 = run_opspilot_turn(
+        db=db_session,
+        event=InboundMessageEvent(
+            message_id="stale-disc-1",
+            phone="+919855667788",
+            sender_name="Meera",
+            text="Can you give me 18% discount on 15 standing desks?",
+        ),
+        send_via_kipps=False,
+        kipps_client=kipps,
+        llm_client=llm,
+        settings=settings,
+    )
+    assert t1["escalated"] is True
+    assert t1["business_action_result"]["discount_pct"] == pytest.approx(18.0)
+
+    # Turn 2: fresh quote request with NO discount mentioned, but LLM mistakenly carries over 18%
+    monkeypatch.setattr(
+        llm,
+        "complete_json",
+        lambda system_prompt, user_prompt, schema: QualificationResult(
+            language="en",
+            intent=Intent.DISCOUNT_REQUEST,
+            extracted_entities={
+                "sku": "AFS-DSK-002",
+                "product": "standing desks",
+                "quantity": 15,
+                "discount_pct": 18.0,
+            },
+            confidence=0.93,
+            lead_score=85,
+            priority=Priority.HIGH,
+            needs_escalation=True,
+            escalation_reason="Requested discount 18% exceeds auto-approval limit (10%)",
+            next_best_action="Escalate discount",
+        ),
+    )
+    t2 = run_opspilot_turn(
+        db=db_session,
+        event=InboundMessageEvent(
+            message_id="stale-disc-2",
+            phone="+919855667788",
+            sender_name="Meera",
+            text="Send me a quote for 15 standing desks",
+        ),
+        send_via_kipps=False,
+        kipps_client=kipps,
+        llm_client=llm,
+        settings=settings,
+    )
+    assert t2["escalated"] is False
+    assert t2["qualification"]["intent"] == Intent.BULK_PURCHASE.value
+    assert "discount_pct" not in (t2["qualification"]["extracted_entities"] or {})
+    assert t2["business_action_result"]["sku"] == "AFS-DSK-002"
+    assert t2["business_action_result"]["quantity"] == 15
+    assert t2["business_action_result"]["discount_pct"] == pytest.approx(10.0)
+    assert t2["business_action_result"]["requires_approval"] is False
+    assert t2["business_action_result"]["status"] == "ISSUED"
+
+    # Fresh contact with LLM erroneously returning stale 18% -> lands directly in QUOTATION_SENT
+    t_fresh = run_opspilot_turn(
+        db=db_session,
+        event=InboundMessageEvent(
+            message_id="stale-disc-fresh-1",
+            phone="+919855667799",
+            sender_name="Meera",
+            text="Send me a quote for 15 standing desks",
+        ),
+        send_via_kipps=False,
+        kipps_client=kipps,
+        llm_client=llm,
+        settings=settings,
+    )
+    assert t_fresh["escalated"] is False
+    assert t_fresh["business_action_result"]["discount_pct"] == pytest.approx(10.0)
+    assert t_fresh["business_action_result"]["requires_approval"] is False
+    assert t_fresh["contact"]["stage"] == LeadStage.QUOTATION_SENT.value
+
+
+def test_markdown_and_doubled_pdf_urls_collapse_to_single_plain_url() -> None:
+    from app.core.config import build_quotation_pdf_url
+    from app.graph.workflow import _normalize_whatsapp_pdf_links
+
+    settings = Settings(
+        DATABASE_URL="sqlite:///:memory:",
+        PUBLIC_BASE_URL="https://opspilot.onrender.com",
+        OPSPILOT_API_KEY="url-secret-123",
+    )
+    signed = build_quotation_pdf_url("QT-URL01", settings)
+    action_res = {"quote_id": "QT-URL01"}
+
+    cases = (
+        f"PDF: [{signed}]({signed})",
+        f"PDF: {signed}: {signed}",
+        f"PDF: {signed} | {signed}",
+        f"PDF: {signed} {signed}",
+        f"PDF: /api/v1/quotations/QT-URL01/pdf: {signed}",
+        f"PDF: [https://opspilot.onrender.com/api/v1/quotations/QT-URL01/pdf]({signed})",
+    )
+    for raw in cases:
+        normalized = _normalize_whatsapp_pdf_links(raw, action_res, settings)
+        assert normalized.count(signed) == 1, f"Expected 1 URL in {normalized!r} from {raw!r}"
+        assert "](" not in normalized
+        assert f"{signed}: {signed}" not in normalized
+
+
+def test_live_resolve_escalation_saves_rendered_wa_template_and_single_line_status(
+    db_session,
+) -> None:
+    from app.core.config import build_quotation_pdf_url
+    from app.integrations.kipps_client import render_escalation_template_text
+
+    phone = "+919152792707"
+    quote_id = "QT-TPL01"
+    db_session.add(
+        ContactMirror(
+            phone=phone,
+            kipps_contact_id="mock_tpl_1",
+            data_json=KippsContact(
+                phone=phone,
+                name="Chinmay",
+                stage=LeadStage.NEGOTIATION,
+                tags=["Needs Human Review"],
+            ).model_dump_json(),
+        )
+    )
+    db_session.add(
+        Conversation(
+            id="conv_tpl_1",
+            phone=phone,
+            stage=LeadStage.NEGOTIATION.value,
+            language="en",
+            escalated=True,
+            messages_json=json.dumps([{"role": "user", "text": "Need 15% off"}]),
+            trace_json="[]",
+            summary_json=json.dumps(
+                {"current_stage": "NEGOTIATION", "owner_brief": "Discount request"}
+            ),
+        )
+    )
+    db_session.add(
+        Quotation(
+            quote_id=quote_id,
+            phone=phone,
+            items_json=json.dumps(
+                [{"sku": "AFS-DSK-002", "name": "Apex Sit-Stand Motorized Desk", "quantity": 15}]
+            ),
+            subtotal_inr=Decimal("420000.00"),
+            discount_pct=Decimal("15.00"),
+            gst_inr=Decimal("64260.00"),
+            total_inr=Decimal("421260.00"),
+            status="PENDING_APPROVAL",
+        )
+    )
+    db_session.commit()
+
+    webhook_posts: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"results": []})
+        body = json.loads(request.content.decode("utf-8"))
+        if "campaign/webhook/handoff" in str(request.url):
+            webhook_posts.append(body)
+        return httpx.Response(200, json={"id": "eeeeeeee-1111-2222-3333-444444444444"})
+
+    live_settings = Settings(
+        DATABASE_URL="sqlite:///:memory:",
+        PUBLIC_BASE_URL="https://opspilot.onrender.com",
+        OPSPILOT_API_KEY="tpl-secret",
+        KIPPS_MODE="live",
+        KIPPS_API_KEY="kipps-tpl-key",
+        KIPPS_HANDOFF_CAMPAIGN_WEBHOOK_URL="https://backend.kipps.ai/campaign/webhook/handoff/",
+    )
+    live = LiveKippsClient(
+        db_session,
+        settings=live_settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    res = resolve_escalation(
+        db=db_session,
+        kipps_client=live,
+        phone=phone,
+        resolution_note="Approved 15%\nfast dispatch",
+        next_stage=LeadStage.NEGOTIATION,
+        settings=live_settings,
+    )
+    assert res["customer_notified"] is True
+    assert len(webhook_posts) == 1
+    payload = webhook_posts[0]
+
+    expected_pdf = build_quotation_pdf_url(quote_id, live_settings)
+    status_summary = payload["status_summary"]
+    assert "\n" not in status_summary
+    assert "\r" not in status_summary
+    assert expected_pdf in status_summary
+    assert "reply YES to confirm" in status_summary
+    assert "15%" in status_summary
+    assert "4,21,260" in status_summary
+
+    expected_rendered = render_escalation_template_text("Chinmay", quote_id, status_summary)
+    assert payload["message"] == expected_rendered
+    assert payload["template_params"] == ["Chinmay", quote_id, status_summary]
+
+    conv = db_session.get(Conversation, "conv_tpl_1")
+    assert conv is not None
+    msgs = json.loads(conv.messages_json)
+    owner_updates = [
+        m for m in msgs if m.get("role") == "assistant" and m.get("author") == "owner_resolution"
+    ]
+    assert len(owner_updates) == 1
+    assert owner_updates[0]["text"] == expected_rendered
+

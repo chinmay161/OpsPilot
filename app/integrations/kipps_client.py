@@ -21,6 +21,37 @@ from app.models.schemas import ConversationSummary, KippsContact, LeadStage, Pri
 logger = logging.getLogger(__name__)
 
 
+ESCALATION_UPDATE_TEMPLATE_NAME = "opspilot_order_escalation_update"
+ESCALATION_UPDATE_TEMPLATE_BODY = (
+    "Hello {{1}}, here is an update on your request (Ref: {{2}}): {{3}}"
+)
+
+
+def sanitize_template_param(value: Any, fallback: str = "") -> str:
+    """Normalize a WhatsApp template body variable to a clean single line (no newlines/tabs)."""
+    if value is None:
+        return fallback
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(value))
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned if cleaned else fallback
+
+
+def render_escalation_template_text(
+    customer_name: str,
+    quote_id: str,
+    status_summary: str,
+) -> str:
+    """Render the exact `opspilot_order_escalation_update` body text with sanitized variables."""
+    p1 = sanitize_template_param(customer_name, fallback="Customer")
+    p2 = sanitize_template_param(quote_id, fallback="N/A")
+    p3 = sanitize_template_param(status_summary, fallback="Update available.")
+    return (
+        ESCALATION_UPDATE_TEMPLATE_BODY.replace("{{1}}", p1)
+        .replace("{{2}}", p2)
+        .replace("{{3}}", p3)
+    )
+
+
 class CreditLimitExceededError(RuntimeError):
     """Raised when live Kipps API calls reach the configured daily UTC limit."""
 
@@ -1295,7 +1326,7 @@ class LiveKippsClient:
         `template_params.0`. When unconfigured, records a SKIPPED entry in KippsOutbox without raising.
         """
         norm_phone = normalize_phone(phone)
-        params = list(template_params or [])
+        params = [sanitize_template_param(p) for p in (template_params or [])]
         campaign_url = (self.settings.KIPPS_HANDOFF_CAMPAIGN_WEBHOOK_URL or "").strip()
 
         if not campaign_url:
@@ -1324,13 +1355,14 @@ class LiveKippsClient:
 
         contact = self._get_local_contact(norm_phone)
         quote_meta = self._get_latest_quote_campaign_fields(norm_phone)
-        resolved_first_name = (
+        resolved_first_name = sanitize_template_param(
             first_name
             or (params[0] if len(params) >= 1 and params[0] else None)
             or (contact.name if contact and contact.name else None)
-            or "Customer"
+            or "Customer",
+            fallback="Customer",
         )
-        resolved_quote_id = (
+        resolved_quote_id = sanitize_template_param(
             quote_id
             if quote_id is not None
             else (
@@ -1339,21 +1371,40 @@ class LiveKippsClient:
                 else quote_meta["quote_id"]
             )
         )
-        resolved_status_summary = (
+        resolved_pdf_url = sanitize_template_param(
+            pdf_url if pdf_url is not None else quote_meta["pdf_url"]
+        )
+        default_status = quote_meta["status_summary"] or text[:240]
+        if resolved_pdf_url and resolved_pdf_url not in default_status:
+            default_status = (
+                f"{default_status}. PDF: {resolved_pdf_url} — reply YES to confirm."
+            )
+        resolved_status_summary = sanitize_template_param(
             status_summary
             if status_summary is not None
-            else (
-                params[2]
-                if len(params) >= 3 and params[2]
-                else (quote_meta["status_summary"] or text[:240])
-            )
+            else (params[2] if len(params) >= 3 and params[2] else default_status)
         )
+        rendered_text = (
+            render_escalation_template_text(
+                resolved_first_name,
+                resolved_quote_id or "N/A",
+                resolved_status_summary,
+            )
+            if template_name == ESCALATION_UPDATE_TEMPLATE_NAME
+            else text
+        )
+        if template_name == ESCALATION_UPDATE_TEMPLATE_NAME:
+            params = [
+                resolved_first_name,
+                resolved_quote_id or "N/A",
+                resolved_status_summary,
+            ]
         payload = self._build_campaign_contact_payload(
             norm_phone,
             contact,
             event_type="handoff_approval_update",
             first_name=resolved_first_name,
-            message=text,
+            message=rendered_text,
             requires_template=True,
             template_name=template_name,
             template_params=params,
@@ -1369,7 +1420,7 @@ class LiveKippsClient:
                 if grand_total_inr is not None
                 else quote_meta["grand_total_inr"]
             ),
-            pdf_url=pdf_url if pdf_url is not None else quote_meta["pdf_url"],
+            pdf_url=resolved_pdf_url,
             contact_name=(contact.name if contact and contact.name else resolved_first_name),
         )
         try:
@@ -1405,7 +1456,7 @@ class LiveKippsClient:
         sent_entry: dict[str, Any] = {
             "channel": "whatsapp",
             "phone": norm_phone,
-            "text": text,
+            "text": rendered_text,
             "requires_template": True,
             "template_name": template_name,
             "template_params": params,
@@ -1422,7 +1473,13 @@ class LiveKippsClient:
             )
         )
         self.db.commit()
-        return {**res, "status": "SENT", "template_name": template_name, "template_params": params}
+        return {
+            **res,
+            "status": "SENT",
+            "template_name": template_name,
+            "template_params": params,
+            "rendered_text": rendered_text,
+        }
 
     def trigger_voice_call(
         self, phone: str, script_context: dict[str, Any]

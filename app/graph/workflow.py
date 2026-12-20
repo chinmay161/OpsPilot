@@ -174,9 +174,59 @@ _BACKTICK_PDF_RE = re.compile(
 _MARKDOWN_LINK_PDF_RE = re.compile(
     r"\[[^\]]*\]\(([^\s)]*/api/v1/quotations/[A-Za-z0-9_-]+/pdf(?:\?[^\s)]*)?)\)"
 )
+_MARKDOWN_LINK_ANY_URL_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+_BARE_URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+_DUPLICATE_URL_RE = re.compile(
+    r"(https?://[^\s|]+?)(?:\s*[:|]\s*|\s+)\1(?=[\s,.;:!?)}\]]|$)",
+    re.IGNORECASE,
+)
 _QUOTATION_PDF_URL_RE = re.compile(
     r"(?:https?://[^\s/]+)?/api/v1/quotations/([A-Za-z0-9_-]+)/pdf(?:\?[A-Za-z0-9_=&%-]*)?"
 )
+
+_DISCOUNT_CUE_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:%|percent\b|pct\b)"
+    r"|\b(?:discounts?|off|less|concession|bargain|rebate|waive|waiver|cheaper|lower\s+price|best\s+price|reduce\s+price|negotiate|special\s+rate|better\s+rate)\b",
+    re.IGNORECASE,
+)
+_DISCOUNT_CUE_INDIC = (
+    "डिस्काउंट",
+    "छूट",
+    "कम",
+    "सवलत",
+    "कमी",
+    "भाव कमी",
+)
+
+
+def _message_explicitly_requests_discount(text: str) -> bool:
+    """Return True only if the current customer message explicitly requests/negotiates a discount."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if _DISCOUNT_CUE_RE.search(raw):
+        return True
+    return any(cue in raw for cue in _DISCOUNT_CUE_INDIC)
+
+
+def _collapse_markdown_url_link(match: re.Match[str]) -> str:
+    """Collapse markdown links whose label equals the URL or is itself a bare http(s) URL."""
+    label = match.group(1).strip()
+    target = match.group(2).strip()
+    if label.rstrip("/") == target.rstrip("/") or _BARE_URL_RE.match(label):
+        return target
+    return match.group(0)
+
+
+def _dedupe_consecutive_urls(text: str) -> str:
+    """Collapse consecutive identical URLs separated by `: `, spaces, newlines, or `|`."""
+    out = text
+    for _ in range(5):
+        updated = _DUPLICATE_URL_RE.sub(r"\1", out)
+        if updated == out:
+            break
+        out = updated
+    return out
 
 
 def _normalize_whatsapp_pdf_links(
@@ -184,16 +234,20 @@ def _normalize_whatsapp_pdf_links(
     action_res: dict[str, Any],
     settings: Settings,
 ) -> str:
-    """Ensure quotation PDF links are plain clickable signed URLs for WhatsApp."""
+    """Ensure quotation PDF links are single plain clickable signed URLs for WhatsApp."""
     text = _MARKDOWN_LINK_PDF_RE.sub(r"\1", reply_text)
+    text = _MARKDOWN_LINK_ANY_URL_RE.sub(_collapse_markdown_url_link, text)
     text = _BACKTICK_PDF_RE.sub(r"\1", text)
+    if settings.public_base_url:
+        text = _QUOTATION_PDF_URL_RE.sub(
+            lambda m: build_quotation_pdf_url(m.group(1), settings),
+            text,
+        )
+
+    text = _dedupe_consecutive_urls(text)
+
     if not settings.public_base_url:
         return text
-
-    text = _QUOTATION_PDF_URL_RE.sub(
-        lambda m: build_quotation_pdf_url(m.group(1), settings),
-        text,
-    )
 
     quote_ids: list[str] = []
     for candidate in (action_res, action_res.get("secondary_action_result")):
@@ -207,7 +261,7 @@ def _normalize_whatsapp_pdf_links(
         if signed_url not in text:
             text = f"{text}\n\n{signed_url}" if text else signed_url
 
-    return text
+    return _dedupe_consecutive_urls(text)
 
 
 def _get_phone_lock(norm_phone: str) -> threading.Lock:
@@ -561,7 +615,9 @@ def build_opspilot_graph(
             f"You are the qualification engine for {biz_cfg.business_name} ({biz_cfg.industry}, {biz_cfg.city}).\n"
             "Classify customer intent, extract entities (sku, product, quantity, budget_inr, discount_pct, "
             "order_id, preferred_slot, city, order_confirmed), detect language ('en', 'hi', or 'mr'), "
-            "and assess lead_score (0-100) and confidence (0.0-1.0)."
+            "and assess lead_score (0-100) and confidence (0.0-1.0).\n"
+            "Only extract discount_pct if the CURRENT customer message explicitly requests or negotiates "
+            "a discount; NEVER carry over discount_pct from conversation history."
         )
         user_prompt = (
             "Catalogue:\n"
@@ -604,9 +660,18 @@ def build_opspilot_graph(
             if reason not in escalation_reasons:
                 escalation_reasons.append(reason)
 
-        discount_pct = _coerce_float_discount(entities.get("discount_pct"))
-        if entities.get("discount_pct") is not None:
-            entities["discount_pct"] = discount_pct
+        msg_requests_discount = _message_explicitly_requests_discount(msg_text)
+        if not msg_requests_discount:
+            # Never carry over stale discount_pct from conversation history on fresh quote requests
+            entities.pop("discount_pct", None)
+            discount_pct = 0.0
+            escalation_reasons = [
+                r for r in escalation_reasons if "discount" not in r.lower()
+            ]
+        else:
+            discount_pct = _coerce_float_discount(entities.get("discount_pct"))
+            if entities.get("discount_pct") is not None:
+                entities["discount_pct"] = discount_pct
         coerced_qty = _coerce_int_qty(entities.get("quantity"))
         if coerced_qty is not None:
             entities["quantity"] = coerced_qty
@@ -678,7 +743,12 @@ def build_opspilot_graph(
         )
         if (
             quote_requested
-            and effective_intent in (Intent.PRODUCT_ENQUIRY, Intent.INVENTORY_ENQUIRY)
+            and effective_intent in (
+                Intent.PRODUCT_ENQUIRY,
+                Intent.INVENTORY_ENQUIRY,
+                Intent.DISCOUNT_REQUEST,
+            )
+            and (msg_requests_discount is False or effective_intent != Intent.DISCOUNT_REQUEST)
             and entities.get("sku")
             and entities.get("quantity")
             and not payment_claimed
@@ -686,8 +756,15 @@ def build_opspilot_graph(
             effective_intent = Intent.BULK_PURCHASE
             priority = Priority.HIGH
 
-        needs_escalation = bool(
+        llm_non_discount_escalation = bool(
             qual.needs_escalation
+            and (
+                msg_requests_discount
+                or "discount" not in str(qual.escalation_reason or "").lower()
+            )
+        )
+        needs_escalation = bool(
+            llm_non_discount_escalation
             or clamped_confidence < biz_cfg.confidence_escalation_threshold
             or discount_pct > biz_cfg.max_auto_discount_pct
             or explicit_human_req
@@ -797,7 +874,11 @@ def build_opspilot_graph(
                         resolved_sku = single_item.sku
 
                 qty = _coerce_int_qty(entities.get("quantity")) or extract_quantity_from_text(msg_text)
-                req_discount = _coerce_float_discount(entities.get("discount_pct"))
+                req_discount = (
+                    _coerce_float_discount(entities.get("discount_pct"))
+                    if _message_explicitly_requests_discount(msg_text)
+                    else 0.0
+                )
 
                 if resolved_sku and qty is not None:
                     quote = actions_svc.generate_quotation(
@@ -1323,7 +1404,7 @@ def build_opspilot_graph(
             "Do NOT output markdown tables, # headings, or raw JSON.\n"
             "Strict grounding: use ONLY exact INR amounts, GST figures, quote IDs, stock counts, dispatch days, "
             "slots, order IDs, and links from the Business action result JSON. Never invent numbers or SKUs.\n"
-            "When sharing a pdf_url, output it as a plain standalone URL with NO backticks and NO markdown brackets.\n"
+            "When sharing a pdf_url, output it once as a plain standalone URL with NO backticks, NO markdown brackets, and NO duplication.\n"
             "If in_stock is false, clearly state available_stock, backorder_qty, and estimated_dispatch_days.\n"
             "If status is slot_unavailable, politely ask the customer to choose from available_slots.\n"
             "If Escalated is true, politely inform the customer in their language that a specialist/manager "
