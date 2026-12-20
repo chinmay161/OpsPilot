@@ -86,6 +86,11 @@ def init_db(target_engine: Optional[Engine] = None) -> None:
     insp = inspect(bound_engine)
     if insp.has_table("follow_ups"):
         existing_cols = {col["name"] for col in insp.get_columns("follow_ups")}
+        ts_type = (
+            "TIMESTAMPTZ"
+            if bound_engine.dialect.name == "postgresql"
+            else "DATETIME"
+        )
         with bound_engine.begin() as conn:
             if "requires_template" not in existing_cols:
                 conn.execute(
@@ -94,4 +99,20 @@ def init_db(target_engine: Optional[Engine] = None) -> None:
             if "template_name" not in existing_cols:
                 conn.execute(
                     text("ALTER TABLE follow_ups ADD COLUMN template_name VARCHAR(128)")
+                )
+            if "delivery_status" not in existing_cols:
+                conn.execute(
+                    text("ALTER TABLE follow_ups ADD COLUMN delivery_status VARCHAR(32)")
+                )
+            if "delivered_at" not in existing_cols:
+                conn.execute(
+                    text(f"ALTER TABLE follow_ups ADD COLUMN delivered_at {ts_type}")
+                )
+            if "read_at" not in existing_cols:
+                conn.execute(
+                    text(f"ALTER TABLE follow_ups ADD COLUMN read_at {ts_type}")
+                )
+            if "replied_at" not in existing_cols:
+                conn.execute(
+                    text(f"ALTER TABLE follow_ups ADD COLUMN replied_at {ts_type}")
                 )

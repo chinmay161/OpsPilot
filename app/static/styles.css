@@ -569,6 +569,11 @@ code {
   gap: 6px;
 }
 
+.delivery-pill {
+  letter-spacing: 0.03em;
+  font-weight: 700;
+}
+
 /* Simulator */
 .preset-row {
   display: flex;

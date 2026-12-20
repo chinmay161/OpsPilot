@@ -861,6 +861,126 @@ def _extract_transcript_text(raw: Any) -> Optional[str]:
     return None
 
 
+@public_pdf_router.post("/webhooks/delivery-status")
+def kipps_delivery_status_webhook(
+    payload: dict[str, Any] = Body(...),
+    token: Optional[str] = Query(default=None),
+    api_key: Optional[str] = Query(default=None),
+    x_opspilot_key: Optional[str] = Header(default=None, alias="X-OpsPilot-Key"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Receive WhatsApp delivery/read/replied/failed status events (supports header or ?token=/?api_key=)."""
+    expected_key = get_settings().opspilot_api_key
+    if expected_key:
+        header_ok = _is_valid_api_key(x_opspilot_key, authorization)
+        query_candidate = (token or api_key or "").strip()
+        query_ok = bool(
+            query_candidate and hmac.compare_digest(query_candidate, expected_key)
+        )
+        if not header_ok and not query_ok:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing OpsPilot API key or webhook token",
+            )
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    contact_obj = payload.get("contact") if isinstance(payload.get("contact"), dict) else {}
+    ws_obj = (
+        payload.get("whatsapp_message_status")
+        if isinstance(payload.get("whatsapp_message_status"), dict)
+        else (
+            data.get("whatsapp_message_status")
+            if isinstance(data.get("whatsapp_message_status"), dict)
+            else {}
+        )
+    )
+
+    phone = _first_non_empty(
+        payload.get("phone"),
+        payload.get("phone_number"),
+        payload.get("to"),
+        payload.get("recipient"),
+        payload.get("contact_phone"),
+        contact_obj.get("phone"),
+        contact_obj.get("phone_number"),
+        data.get("phone"),
+        data.get("phone_number"),
+        data.get("to"),
+        data.get("recipient"),
+    )
+    if not phone:
+        raise HTTPException(
+            status_code=422, detail="Missing customer phone in delivery-status payload"
+        )
+
+    status = _first_non_empty(
+        payload.get("delivery_status"),
+        payload.get("status"),
+        payload.get("event"),
+        payload.get("event_type"),
+        ws_obj.get("delivery_status"),
+        data.get("delivery_status"),
+        data.get("status"),
+        data.get("event"),
+    )
+    if not status:
+        raise HTTPException(
+            status_code=422, detail="Missing status/event in delivery-status payload"
+        )
+
+    quote_id = _first_non_empty(payload.get("quote_id"), data.get("quote_id"))
+    campaign_id = _first_non_empty(
+        payload.get("campaign_id"),
+        payload.get("campaign_uuid"),
+        data.get("campaign_id"),
+        data.get("campaign_uuid"),
+    )
+    message_id = _first_non_empty(
+        payload.get("message_id"),
+        payload.get("id"),
+        data.get("message_id"),
+        data.get("id"),
+    )
+    error_message = _first_non_empty(
+        payload.get("error_message"),
+        payload.get("reason"),
+        ws_obj.get("error_message"),
+        data.get("error_message"),
+        data.get("reason"),
+    )
+    raw_ts = _first_non_empty(
+        payload.get("timestamp"),
+        ws_obj.get("created_at"),
+        data.get("timestamp"),
+        data.get("created_at"),
+    )
+    event_ts: Optional[datetime] = None
+    if raw_ts:
+        try:
+            event_ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        except ValueError:
+            event_ts = None
+
+    settings = get_settings()
+    kipps_client = get_kipps_client(db, settings=settings)
+    svc = FollowUpService(db=db, kipps_client=kipps_client)
+    try:
+        result = svc.handle_delivery_status(
+            phone=phone,
+            status=status,
+            quote_id=quote_id,
+            campaign_id=campaign_id,
+            message_id=message_id,
+            timestamp=event_ts,
+            error_message=error_message,
+            settings=settings,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _to_json_safe(result)
+
+
 @router.post("/webhooks/kipps/voice-outcome")
 def kipps_voice_outcome_webhook(
     payload: dict[str, Any] = Body(...),

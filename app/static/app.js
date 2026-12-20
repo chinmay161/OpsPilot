@@ -309,11 +309,34 @@ function renderFollowups(overview) {
           ? "badge-neutral"
           : "badge-emerald";
 
+      const ds = (fu.delivery_status || "").toUpperCase();
+      const deliveryBadgeClass =
+        ds === "READ" || ds === "REPLIED"
+          ? "badge-emerald"
+          : ds === "DELIVERED"
+          ? "badge-indigo"
+          : ds === "FAILED"
+          ? "badge-rose"
+          : "badge-neutral";
+      const deliveryTitleParts = [];
+      if (fu.delivered_at) deliveryTitleParts.push(`Delivered: ${formatTime(fu.delivered_at)}`);
+      if (fu.read_at) deliveryTitleParts.push(`Read: ${formatTime(fu.read_at)}`);
+      if (fu.replied_at) deliveryTitleParts.push(`Replied: ${formatTime(fu.replied_at)}`);
+      const deliveryPill = ds
+        ? `<span class="badge ${deliveryBadgeClass} delivery-pill" title="${escapeHtml(deliveryTitleParts.join(" | ") || `Delivery status: ${ds}`)}">${escapeHtml(ds)}</span>`
+        : "";
+      const stepLabel =
+        fu.template_name === "opspilot_silent_buyer_nudge"
+          ? `Silent Nudge • ${escapeHtml(fu.channel)}`
+          : fu.template_name === "opspilot_delivery_failure_fallback"
+          ? `Failure Fallback • ${escapeHtml(fu.channel)}`
+          : `Step ${fu.step_number} • ${escapeHtml(fu.channel)}`;
+
       let preview = fu.message_template;
       if (fu.channel === "VOICE") {
         try {
           const parsed = JSON.parse(fu.message_template);
-          preview = `Voice Script (${(parsed.language || "en").toUpperCase()}): ${parsed.product || "Enquiry"} ${parsed.quote_id ? `• Quote ${parsed.quote_id}` : ""}`;
+          preview = `Voice Script (${(parsed.language || "en").toUpperCase()}): ${parsed.product || parsed.reason || "Enquiry"} ${parsed.quote_id ? `• Quote ${parsed.quote_id}` : ""}`;
         } catch {
           preview = fu.message_template;
         }
@@ -343,7 +366,8 @@ function renderFollowups(overview) {
               <span class="muted">(${escapeHtml(fu.phone)})</span>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-              <span class="badge badge-neutral">Step ${fu.step_number} • ${escapeHtml(fu.channel)}</span>
+              <span class="badge badge-neutral">${stepLabel}</span>
+              ${deliveryPill}
               <span class="badge ${statusBadge}">${escapeHtml(fu.status)}</span>
               <span class="muted tabular">${formatTime(fu.scheduled_for)}</span>
             </div>

@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     BUSINESS_CONFIG_PATH: str = "config/business_config.json"
     CATALOG_SHEET_CSV_URL: str = ""
     CATALOG_CACHE_TTL_SECONDS: int = Field(default=60, ge=0)
+    SILENT_AFTER_DELIVERY_HOURS: int = Field(default=4, ge=1)
 
     @model_validator(mode="before")
     @classmethod

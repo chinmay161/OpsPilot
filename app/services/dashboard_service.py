@@ -206,11 +206,18 @@ def _compute_operations_metrics(
             if contact
             else ""
         )
-        replied_cancelled = cancel_reason == "customer_replied" and any(
+        replied_cancelled = cancel_reason in (
+            "customer_replied",
+            "delivery_replied_event",
+        ) and any(
             fu.phone == phone and fu.status == FollowUpStatus.CANCELLED.value
             for fu in followups
         )
-        if replied_cancelled:
+        delivery_replied = any(
+            fu.phone == phone and getattr(fu, "delivery_status", None) == "REPLIED"
+            for fu in followups
+        )
+        if replied_cancelled or delivery_replied:
             followed_up_phones.add(phone)
 
         if phone not in followed_up_phones:
@@ -230,6 +237,7 @@ def _compute_operations_metrics(
 
         if (
             replied_cancelled
+            or delivery_replied
             or replied_after_exec
             or stage_val in (LeadStage.NEGOTIATION.value, LeadStage.WON.value)
         ):

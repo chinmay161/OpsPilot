@@ -12,8 +12,8 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.config import BusinessConfig, load_business_config
-from app.db.models import ContactMirror, Conversation, FollowUp, utcnow
+from app.core.config import BusinessConfig, Settings, get_settings, load_business_config
+from app.db.models import ContactMirror, Conversation, FollowUp, KippsOutbox, utcnow
 from app.db.session import normalize_phone
 from app.integrations.kipps_client import (
     CreditLimitExceededError,
@@ -29,6 +29,56 @@ _AUTO_LOST_NEXT_BEST_ACTION = (
 _AUTO_LOST_AUDIT_TEXT = (
     "[Auto-Lifecycle -> LOST] Follow-up sequence exhausted with no customer response"
 )
+
+_SILENT_NUDGE_TEMPLATE = "opspilot_silent_buyer_nudge"
+_DELIVERY_FAILURE_FALLBACK_TEMPLATE = "opspilot_delivery_failure_fallback"
+
+_DELIVERY_STATUS_MAP: dict[str, str] = {
+    "sent": "SENT",
+    "delivered": "DELIVERED",
+    "read": "READ",
+    "replied": "REPLIED",
+    "failed": "FAILED",
+    "delivery_failed": "FAILED",
+    "undelivered": "FAILED",
+}
+
+_DELIVERY_STATUS_RANK: dict[str, int] = {
+    "SENT": 1,
+    "DELIVERED": 2,
+    "READ": 3,
+    "REPLIED": 4,
+    "FAILED": 0,
+}
+
+
+def normalize_delivery_status(raw: str) -> str:
+    """Normalize webhook/Kipps WhatsappStatusMessage delivery status to canonical enum."""
+    key = (raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    normalized = _DELIVERY_STATUS_MAP.get(key)
+    if not normalized:
+        raise ValueError(f"Unsupported delivery status: {raw!r}")
+    return normalized
+
+
+def _localized_silent_nudge_message(
+    language: str, customer_name: str, quote_id: Optional[str]
+) -> str:
+    q_part = f" ({quote_id})" if quote_id else ""
+    if language == "hi":
+        return (
+            f"नमस्ते {customer_name}, क्या आपने हमारा संदेश{q_part} देख लिया? "
+            "अगर कोई प्रश्न हो या ऑर्डर आगे बढ़ाना हो तो कृपया रिप्लाई करें।"
+        )
+    if language == "mr":
+        return (
+            f"नमस्कार {customer_name}, तुम्ही आमचा संदेश{q_part} पाहिला का? "
+            "काही प्रश्न असल्यास किंवा ऑर्डर पुढे न्यायची असल्यास कृपया रिप्लाय करा."
+        )
+    return (
+        f"Hi {customer_name}, checking in on our message{q_part} — "
+        "let us know if you have any questions or would like to confirm!"
+    )
 from app.models.schemas import (
     ConversationSummary,
     FollowUpChannel,
@@ -93,6 +143,10 @@ def _serialize_followup(row: FollowUp) -> dict[str, Any]:
         "requires_template": bool(getattr(row, "requires_template", False)),
         "template_name": getattr(row, "template_name", None),
         "status": row.status,
+        "delivery_status": getattr(row, "delivery_status", None),
+        "delivered_at": _as_utc(row.delivered_at).isoformat() if getattr(row, "delivered_at", None) else None,
+        "read_at": _as_utc(row.read_at).isoformat() if getattr(row, "read_at", None) else None,
+        "replied_at": _as_utc(row.replied_at).isoformat() if getattr(row, "replied_at", None) else None,
         "created_at": _as_utc(row.created_at).isoformat(),
         "executed_at": _as_utc(row.executed_at).isoformat() if row.executed_at else None,
     }
@@ -516,6 +570,8 @@ class FollowUpService:
                 requires_template=bool(getattr(job, "requires_template", False)),
             )
             job.status = FollowUpStatus.SENT.value
+            if not getattr(job, "delivery_status", None):
+                job.delivery_status = "SENT"
             if not will_exhaust_sequence:
                 self.kipps_client.update_stage_and_tags(
                     phone=job.phone,
@@ -540,6 +596,8 @@ class FollowUpService:
                     job.phone, script_context
                 )
                 job.status = FollowUpStatus.SENT.value
+                if not getattr(job, "delivery_status", None):
+                    job.delivery_status = "SENT"
                 if not will_exhaust_sequence:
                     self.kipps_client.update_stage_and_tags(
                         phone=job.phone,
@@ -594,6 +652,8 @@ class FollowUpService:
 
         else:
             job.status = FollowUpStatus.SENT.value
+            if not getattr(job, "delivery_status", None):
+                job.delivery_status = "SENT"
             action_result = {"status": "unknown_channel_noop", "channel": job.channel}
 
         job.executed_at = utcnow()
@@ -906,4 +966,361 @@ class FollowUpService:
             "tags_applied": ["Voice Unanswered"],
             "handoff_result": handoff_result,
             "contact": updated_contact.model_dump(mode="json"),
+        }
+
+    @staticmethod
+    def _append_delivery_audit(
+        conv: Optional[Conversation], text: str, ts_iso: str, status_tag: str
+    ) -> None:
+        if conv is None:
+            return
+        try:
+            msgs = json.loads(conv.messages_json or "[]")
+            if not isinstance(msgs, list):
+                msgs = []
+        except json.JSONDecodeError:
+            msgs = []
+        msgs.append(
+            {
+                "role": "system",
+                "author": "delivery_event",
+                "text": text,
+                "timestamp": ts_iso,
+            }
+        )
+        conv.messages_json = json.dumps(msgs, ensure_ascii=False)
+        try:
+            trace = json.loads(conv.trace_json or "[]")
+            if not isinstance(trace, list):
+                trace = []
+        except json.JSONDecodeError:
+            trace = []
+        trace.append(
+            {
+                "node": "delivery_status_event",
+                "status": status_tag,
+                "duration_ms": 0.0,
+                "detail": text,
+            }
+        )
+        conv.trace_json = json.dumps(trace, ensure_ascii=False)
+
+    def _update_outbox_delivery(
+        self,
+        norm_phone: str,
+        delivery_status: str,
+        ts_iso: str,
+        *,
+        quote_id: Optional[str] = None,
+        campaign_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+        error_message: Optional[str] = None,
+    ) -> Optional[KippsOutbox]:
+        outbox_row = self.db.scalar(
+            select(KippsOutbox)
+            .where(KippsOutbox.phone == norm_phone)
+            .order_by(KippsOutbox.id.desc())
+        )
+        if outbox_row is not None:
+            try:
+                payload = json.loads(outbox_row.payload_json or "{}")
+                if not isinstance(payload, dict):
+                    payload = {}
+            except json.JSONDecodeError:
+                payload = {}
+            payload["delivery_status"] = delivery_status
+            payload["delivery_updated_at"] = ts_iso
+            if delivery_status == "DELIVERED":
+                payload.setdefault("delivered_at", ts_iso)
+            elif delivery_status == "READ":
+                payload.setdefault("delivered_at", ts_iso)
+                payload["read_at"] = ts_iso
+            elif delivery_status == "REPLIED":
+                payload["replied_at"] = ts_iso
+            elif delivery_status == "FAILED":
+                payload["status"] = "FAILED"
+                payload["error_message"] = error_message or "delivery_failed"
+            if quote_id:
+                payload["quote_id"] = quote_id
+            if campaign_id:
+                payload["campaign_id"] = campaign_id
+            if message_id:
+                payload["message_id"] = message_id
+            outbox_row.payload_json = json.dumps(payload, ensure_ascii=False)
+            return outbox_row
+
+        if delivery_status == "FAILED":
+            entry: dict[str, Any] = {
+                "channel": "whatsapp",
+                "phone": norm_phone,
+                "status": "FAILED",
+                "delivery_status": "FAILED",
+                "error_message": error_message or "delivery_failed",
+                "quote_id": quote_id or "",
+                "campaign_id": campaign_id or "",
+                "message_id": message_id or "",
+                "timestamp": ts_iso,
+            }
+            new_row = KippsOutbox(
+                mode="live",
+                channel="whatsapp",
+                phone=norm_phone,
+                payload_json=json.dumps(entry, ensure_ascii=False),
+            )
+            self.db.add(new_row)
+            return new_row
+        return None
+
+    def handle_delivery_status(
+        self,
+        phone: str,
+        status: str,
+        *,
+        quote_id: Optional[str] = None,
+        campaign_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+        timestamp: Optional[datetime] = None,
+        error_message: Optional[str] = None,
+        settings: Optional[Settings] = None,
+    ) -> dict[str, Any]:
+        """Process WhatsApp delivery/read/reply/failure events and drive event-based follow-ups."""
+        cfg = settings or get_settings()
+        norm_phone = normalize_phone(phone)
+        norm_status = normalize_delivery_status(status)
+        event_dt = _as_utc(timestamp or utcnow())
+        ts_iso = event_dt.isoformat()
+        silent_hours = max(1, int(cfg.SILENT_AFTER_DELIVERY_HOURS))
+
+        conv = self.db.scalar(
+            select(Conversation)
+            .where(Conversation.phone == norm_phone)
+            .order_by(Conversation.updated_at.desc())
+        )
+        current_stage = self._get_contact_stage(norm_phone)
+        mirror = self.db.get(ContactMirror, norm_phone)
+        customer_name = "Customer"
+        if mirror is not None:
+            try:
+                contact = KippsContact.model_validate_json(mirror.data_json)
+                if contact.name:
+                    customer_name = contact.name
+            except Exception:
+                pass
+        language = (conv.language if conv is not None else "en") or "en"
+        if language in ("hi_latn", "hi"):
+            base_lang = "hi"
+        elif language in ("mr_latn", "mr"):
+            base_lang = "mr"
+        else:
+            base_lang = "en"
+
+        # Find latest relevant FollowUp row (prefer active/sent over cancelled)
+        target_fu = self.db.scalar(
+            select(FollowUp)
+            .where(
+                FollowUp.phone == norm_phone,
+                FollowUp.status.in_(
+                    (
+                        FollowUpStatus.SENT.value,
+                        FollowUpStatus.ESCALATED.value,
+                        FollowUpStatus.PENDING.value,
+                        "SCHEDULED",
+                    )
+                ),
+            )
+            .order_by(FollowUp.executed_at.desc(), FollowUp.created_at.desc())
+        )
+        if target_fu is None:
+            target_fu = self.db.scalar(
+                select(FollowUp)
+                .where(FollowUp.phone == norm_phone)
+                .order_by(FollowUp.created_at.desc())
+            )
+
+        def _apply_status(row: Optional[FollowUp], new_st: str) -> None:
+            if row is None:
+                return
+            if new_st == "FAILED":
+                row.delivery_status = "FAILED"
+                return
+            old_rank = _DELIVERY_STATUS_RANK.get(row.delivery_status or "", -1)
+            new_rank = _DELIVERY_STATUS_RANK.get(new_st, 0)
+            if new_rank >= old_rank:
+                row.delivery_status = new_st
+            if new_st == "DELIVERED":
+                if row.delivered_at is None:
+                    row.delivered_at = event_dt
+            elif new_st == "READ":
+                if row.delivered_at is None:
+                    row.delivered_at = event_dt
+                if row.read_at is None:
+                    row.read_at = event_dt
+            elif new_st == "REPLIED":
+                if row.replied_at is None:
+                    row.replied_at = event_dt
+
+        _apply_status(target_fu, norm_status)
+        self._update_outbox_delivery(
+            norm_phone,
+            norm_status,
+            ts_iso,
+            quote_id=quote_id,
+            campaign_id=campaign_id,
+            message_id=message_id,
+            error_message=error_message,
+        )
+
+        armed_followup: Optional[dict[str, Any]] = None
+        fallback_followup: Optional[dict[str, Any]] = None
+        cancelled_count = 0
+        audit_note = ""
+
+        if norm_status == "SENT":
+            audit_note = "[Delivery Event -> SENT] Outbound WhatsApp message sent"
+            self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
+
+        elif norm_status in ("DELIVERED", "READ"):
+            existing_nudge = self.db.scalar(
+                select(FollowUp).where(
+                    FollowUp.phone == norm_phone,
+                    FollowUp.template_name == _SILENT_NUDGE_TEMPLATE,
+                    FollowUp.status.in_((FollowUpStatus.PENDING.value, "SCHEDULED")),
+                )
+            )
+            if existing_nudge is not None:
+                _apply_status(existing_nudge, norm_status)
+                audit_note = (
+                    f"[Delivery Event -> {norm_status}] Updated delivery status "
+                    "(silent-buyer nudge already armed)"
+                )
+                self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
+            elif (
+                current_stage not in (LeadStage.WON, LeadStage.LOST)
+                and not self._has_customer_reply_since(conv, event_dt)
+            ):
+                nudge_msg = _localized_silent_nudge_message(base_lang, customer_name, quote_id)
+                nudge_row = FollowUp(
+                    id=f"fu_{uuid4().hex[:12]}",
+                    phone=norm_phone,
+                    step_number=0,
+                    channel=FollowUpChannel.WHATSAPP.value,
+                    scheduled_for=event_dt + timedelta(hours=silent_hours),
+                    message_template=nudge_msg,
+                    requires_template=True,
+                    template_name=_SILENT_NUDGE_TEMPLATE,
+                    status=FollowUpStatus.PENDING.value,
+                    delivery_status=norm_status,
+                    delivered_at=event_dt,
+                    read_at=event_dt if norm_status == "READ" else None,
+                )
+                self.db.add(nudge_row)
+                self.db.flush()
+                armed_followup = _serialize_followup(nudge_row)
+                audit_note = (
+                    f"[Delivery Event -> {norm_status}] Armed silent-buyer nudge "
+                    f"(+{silent_hours}h if no reply)"
+                )
+                self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
+            else:
+                audit_note = (
+                    f"[Delivery Event -> {norm_status}] Recorded status "
+                    f"(no nudge armed; stage={current_stage.value})"
+                )
+                self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
+
+        elif norm_status == "REPLIED":
+            # Mark any recently delivered/read/sent rows as REPLIED so UI & metrics reflect recovery
+            recent_rows = list(
+                self.db.scalars(
+                    select(FollowUp).where(
+                        FollowUp.phone == norm_phone,
+                        FollowUp.status.in_(
+                            (
+                                FollowUpStatus.SENT.value,
+                                FollowUpStatus.ESCALATED.value,
+                                FollowUpStatus.PENDING.value,
+                                "SCHEDULED",
+                            )
+                        ),
+                    )
+                )
+            )
+            for row in recent_rows:
+                _apply_status(row, "REPLIED")
+            self.db.commit()
+            cancelled_count = self.cancel_pending_followups(
+                norm_phone, reason="delivery_replied_event"
+            )
+            audit_note = (
+                f"[Delivery Event -> REPLIED] Cancelled {cancelled_count} pending "
+                "follow-up(s) (buyer replied)"
+            )
+            self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
+
+        elif norm_status == "FAILED":
+            reason_str = (error_message or "delivery_failed").strip()
+            existing_fallback = self.db.scalar(
+                select(FollowUp).where(
+                    FollowUp.phone == norm_phone,
+                    FollowUp.template_name == _DELIVERY_FAILURE_FALLBACK_TEMPLATE,
+                    FollowUp.status.in_((FollowUpStatus.PENDING.value, "SCHEDULED")),
+                )
+            )
+            if current_stage not in (LeadStage.WON, LeadStage.LOST) and existing_fallback is None:
+                if cfg.KIPPS_VOICE_ENABLED:
+                    fb_channel = FollowUpChannel.VOICE.value
+                    fb_template = json.dumps(
+                        {
+                            "customer_name": customer_name,
+                            "language": base_lang,
+                            "quote_id": quote_id,
+                            "reason": f"WhatsApp delivery failed: {reason_str}",
+                            "business_name": self.config.business_name,
+                        },
+                        ensure_ascii=False,
+                    )
+                else:
+                    fb_channel = FollowUpChannel.OWNER_ALERT.value
+                    fb_template = (
+                        f"WhatsApp delivery FAILED for {customer_name} ({norm_phone}). "
+                        f"Reason: {reason_str}. Quote: {quote_id or 'N/A'}."
+                    )
+                fb_row = FollowUp(
+                    id=f"fu_{uuid4().hex[:12]}",
+                    phone=norm_phone,
+                    step_number=0,
+                    channel=fb_channel,
+                    scheduled_for=event_dt,
+                    message_template=fb_template,
+                    requires_template=False,
+                    template_name=_DELIVERY_FAILURE_FALLBACK_TEMPLATE,
+                    status=FollowUpStatus.PENDING.value,
+                    delivery_status="FAILED",
+                )
+                self.db.add(fb_row)
+                self.db.flush()
+                fallback_followup = _serialize_followup(fb_row)
+                audit_note = (
+                    f"[Delivery Event -> FAILED] WhatsApp delivery failed ({reason_str}); "
+                    f"queued {fb_channel} fallback"
+                )
+            else:
+                audit_note = (
+                    f"[Delivery Event -> FAILED] WhatsApp delivery failed ({reason_str})"
+                )
+            self._append_delivery_audit(conv, audit_note, ts_iso, "warning")
+
+        self.db.commit()
+
+        return {
+            "phone": norm_phone,
+            "delivery_status": norm_status,
+            "timestamp": ts_iso,
+            "quote_id": quote_id,
+            "campaign_id": campaign_id,
+            "message_id": message_id,
+            "armed_followup": armed_followup,
+            "fallback_followup": fallback_followup,
+            "cancelled_followups": cancelled_count,
+            "audit_note": audit_note,
         }
