@@ -67,6 +67,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_core import PydanticUndefined
 
 from app.core.config import Settings, get_settings
+from app.services.language_service import detect_language_and_script
 from app.models.schemas import (
     ConversationSummary,
     Intent,
@@ -353,12 +354,16 @@ class LLMClient:
     def _normalize_language_value(raw: Any) -> str:
         if not isinstance(raw, str) or not raw.strip():
             return "en"
-        lower = raw.strip().lower()
-        if lower in ("hi", "hindi", "hin") or lower.startswith("hi-") or lower.startswith("hi_"):
+        lower = raw.strip().lower().replace("-", "_")
+        if lower in ("hi_latn", "hinglish", "roman_hindi", "hi_roman"):
+            return "hi_latn"
+        if lower in ("mr_latn", "roman_marathi", "mr_roman", "marathish"):
+            return "mr_latn"
+        if lower in ("hi", "hindi", "hin") or lower.startswith("hi_"):
             return "hi"
-        if lower in ("mr", "marathi", "mar") or lower.startswith("mr-") or lower.startswith("mr_"):
+        if lower in ("mr", "marathi", "mar") or lower.startswith("mr_"):
             return "mr"
-        if lower in ("en", "english", "eng") or lower.startswith("en-") or lower.startswith("en_"):
+        if lower in ("en", "english", "eng") or lower.startswith("en_"):
             return "en"
         return "en"
 
@@ -723,30 +728,7 @@ class LLMClient:
 
     @staticmethod
     def _infer_language(text: str) -> str:
-        if any("\u0900" <= ch <= "\u097f" for ch in text):
-            marathi_markers = (
-                "पाहिजे",
-                "किती",
-                "दर",
-                "खुर्ची",
-                "खुर्च्या",
-                "सवलत",
-                "आहे",
-                "आहेत",
-                "माहिती",
-                "पुणे",
-                "मला",
-                "तुम्ही",
-                "ऑर्डरची",
-                "मिळेल",
-                "सांगा",
-                "घ्यायची",
-                "हवी",
-            )
-            if any(word in text for word in marathi_markers):
-                return "mr"
-            return "hi"
-        return "en"
+        return detect_language_and_script(text)
 
     @staticmethod
     def _extract_product_query(text: str) -> Optional[str]:
@@ -788,9 +770,12 @@ class LLMClient:
                 raw_slot = f"{raw_slot} IST"
             entities["preferred_slot"] = raw_slot
 
-        disc_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत|टक्के)", lower)
+        disc_match = re.search(
+            r"(?:(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत|टक्के)|discount(?:_pct)?\s*[:=]\s*(\d+(?:\.\d+)?))",
+            lower,
+        )
         if disc_match:
-            entities["discount_pct"] = float(disc_match.group(1))
+            entities["discount_pct"] = float(disc_match.group(1) or disc_match.group(2))
 
         # Parse budget in INR (handles Indian commas like 2,00,000, lakhs, or k)
         budget_patterns = (
@@ -822,7 +807,7 @@ class LLMClient:
             scrubbed = re.sub(pat, " ", scrubbed, flags=re.IGNORECASE)
 
         qty_match = re.search(
-            r"\b(\d{1,4})\s*(?:units?|pcs?|pieces?|nos?|ergonomic\s+chairs?|office\s+chairs?|chairs?|desks?|tables?|sofas?|workstations?|cabinets?|कुर्सी|कुर्सियां|खुर्ची|खुर्च्या|टेबल|डेस्क)\b",
+            r"(?<![\d\-])\b(\d{1,4})\s*(?:units?|pcs?|pieces?|nos?|ergonomic\s+chairs?|office\s+chairs?|chairs?|desks?|tables?|sofas?|workstations?|cabinets?|कुर्सी|कुर्सियां|खुर्ची|खुर्च्या|टेबल|डेस्क)\b",
             scrubbed.lower(),
         )
         if qty_match:
@@ -888,6 +873,8 @@ class LLMClient:
             "price", "cost", "quote", "quotation", "catalogue", "catalog",
             "human", "manager", "owner", "agent", "representative", "escalate",
             "urgent", "complaint", "damaged", "support",
+            "chhut", "savalat", "savlat", "bhav", "kimmat", "kursi", "khurchi",
+            "chahiye", "pahije", "batao", "sanga", "bhejo", "pathva",
             # Hindi & Marathi cues
             "कुर्सी", "कुर्सियां", "चाहिए", "ऑर्डर", "डिस्काउंट", "भाव", "स्टॉक", "पेमेंट", "अपॉइंटमेंट",
             "पाहिजे", "किती", "दर", "खुर्ची", "खुर्च्या", "सवलत", "माहिती", "ऑर्डरची", "भेट", "शोरूम",
@@ -1091,8 +1078,12 @@ class LLMClient:
         )
 
     def _mock_complete_text(self, system_prompt: str, user_prompt: str) -> str:
-        """Return grounded mock text in en/hi/mr when invoked by compose_reply, else Phase 1 fallback."""
-        lang_match = re.search(r"^Target language:\s*(en|hi|mr)\b", user_prompt, re.IGNORECASE | re.MULTILINE)
+        """Return grounded mock text in en/hi/hi_latn/mr/mr_latn when invoked by compose_reply."""
+        lang_match = re.search(
+            r"^Target language:\s*(en|hi_latn|hi|mr_latn|mr)\b",
+            user_prompt,
+            re.IGNORECASE | re.MULTILINE,
+        )
         if not lang_match:
             snippet = " ".join(user_prompt.strip().split())[:120]
             if snippet:
@@ -1112,7 +1103,9 @@ class LLMClient:
         escalation_notice = {
             "en": "A specialist manager is reviewing your request and will get back to you shortly.",
             "hi": "हमारे विशेषज्ञ और मैनेजर आपके अनुरोध की समीक्षा कर रहे हैं और शीघ्र ही आपसे संपर्क करेंगे।",
+            "hi_latn": "Hamare specialist manager aapki request review kar rahe hain aur jaldi hi aapse contact karenge.",
             "mr": "आमचे तज्ज्ञ आणि व्यवस्थापक तुमच्या विनंतीचे पुनरावलोकन करत आहेत आणि लवकरच तुमच्याशी संपर्क साधतील.",
+            "mr_latn": "Amche specialist manager tumchi request review karat aahet ani lavkarach tumchyashi sampark sadhtil.",
         }[language]
 
         parts: list[str] = []
@@ -1133,10 +1126,18 @@ class LLMClient:
                     msg = f"{prod} ({qty} नग) के लिए आपका कोटेशन {qid} तैयार है: छूट {disc}%, 18% GST ₹{gst}, कुल राशि ₹{total}।"
                     if not in_stock:
                         msg += f" (स्टॉक में {avail} नग उपलब्ध, {backorder} नग बैकऑर्डर; अनुमानित डिस्पैच {dispatch_days} दिन)"
+                elif language == "hi_latn":
+                    msg = f"{prod} ({qty} units) ke liye aapka quotation {qid} ready hai: discount {disc}%, 18% GST ₹{gst}, total ₹{total}."
+                    if not in_stock:
+                        msg += f" (Stock mein {avail} units available, {backorder} backorder; dispatch {dispatch_days} days)"
                 elif language == "mr":
                     msg = f"{prod} ({qty} नग) साठी तुमचे कोटेशन {qid} तयार आहे: सवलत {disc}%, 18% GST ₹{gst}, एकूण रक्कम ₹{total}."
                     if not in_stock:
                         msg += f" (स्टॉकमध्ये {avail} नग उपलब्ध, {backorder} नग बॅकऑर्डर; अंदाजे डिस्पॅच {dispatch_days} दिवस)"
+                elif language == "mr_latn":
+                    msg = f"{prod} ({qty} units) sathi tumche quotation {qid} tayar aahe: savalat {disc}%, 18% GST ₹{gst}, ekun rakkam ₹{total}."
+                    if not in_stock:
+                        msg += f" (Stock madhe {avail} units uplabdh, {backorder} backorder; dispatch {dispatch_days} divas)"
                 else:
                     msg = f"Quotation {qid} for {qty}x {prod}: {disc}% discount, 18% GST ₹{gst}, total ₹{total}."
                     if not in_stock:
@@ -1250,8 +1251,12 @@ class LLMClient:
         if not parts:
             if language == "hi":
                 parts.append("संपर्क करने के लिए धन्यवाद! कृपया बताएं कि हम आपकी किस प्रकार सहायता कर सकते हैं।")
+            elif language == "hi_latn":
+                parts.append("Sampark karne ke liye dhanyavaad! Kripya batayein hum aapki kaise madad kar sakte hain.")
             elif language == "mr":
                 parts.append("संपर्क साधल्याबद्दल धन्यवाद! आम्ही तुम्हाला कशी मदत करू शकतो ते सांगा.")
+            elif language == "mr_latn":
+                parts.append("Sampark sadhlyabaddal dhanyavaad! Aamhi tumhala kashi madat karu shakto te sanga.")
             else:
                 parts.append("Thank you for reaching out! How can we assist you today?")
 

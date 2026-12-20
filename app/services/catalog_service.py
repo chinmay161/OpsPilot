@@ -171,7 +171,7 @@ _PHRASE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
 _GENERIC_QUALIFIERS = frozenset({"office", "executive", "apex", "cm", "mm"})
 
 _QTY_BEFORE_PRODUCT_RE = re.compile(
-    r"(?<!\d)(\d{1,4})\s+(?:[a-zA-Z\-]+\s+){0,3}"
+    r"(?<![\d\-])(\d{1,4})\s+(?:[a-zA-Z\-]+\s+){0,3}"
     r"(?:chair|desk|table|sofa|workstation|cabinet|cluster|unit|pc|piece)s?\b",
     re.IGNORECASE,
 )
