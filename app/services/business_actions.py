@@ -12,9 +12,10 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import BusinessConfig, load_business_config
+from app.core.config import BusinessConfig, CatalogueItem, load_business_config
 from app.db.models import Appointment, Quotation
 from app.db.session import normalize_phone
+from app.services.catalog_service import get_active_business_config
 
 _TWO_PLACES = Decimal("0.01")
 _GST_RATE = Decimal("0.18")
@@ -32,12 +33,19 @@ class BusinessActionsService:
         self, db: Session, business_config: Optional[BusinessConfig] = None
     ) -> None:
         self.db = db
-        self.config = business_config or load_business_config()
+        self._explicit_config = business_config is not None
+        self.config = get_active_business_config(business_config=business_config)
+
+    def _current_catalogue(self) -> list[CatalogueItem]:
+        if self._explicit_config:
+            return list(self.config.catalogue)
+        self.config = get_active_business_config()
+        return list(self.config.catalogue)
 
     def lookup_inventory(self, query: str) -> list[dict[str, Any]]:
         q = (query or "").strip().lower()
         results: list[dict[str, Any]] = []
-        for item in self.config.catalogue:
+        for item in self._current_catalogue():
             if (
                 not q
                 or q in item.sku.lower()
@@ -74,7 +82,7 @@ class BusinessActionsService:
         norm_phone = normalize_phone(phone)
         target_sku = (sku or "").strip().lower()
         item = next(
-            (entry for entry in self.config.catalogue if entry.sku.lower() == target_sku),
+            (entry for entry in self._current_catalogue() if entry.sku.lower() == target_sku),
             None,
         )
         if item is None:

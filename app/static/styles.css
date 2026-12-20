@@ -310,6 +310,33 @@ code {
 .text-indigo { color: var(--accent); }
 .text-rose { color: var(--rose); }
 
+/* Live Operations Metrics Strip */
+.metrics-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.metric-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.metric-value {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
 /* Workspace */
 .workspace {
   display: grid;
@@ -863,6 +890,9 @@ textarea:focus {
   .kpi-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
+  .metrics-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .workspace {
     grid-template-columns: 1fr;
   }
@@ -873,7 +903,8 @@ textarea:focus {
 }
 
 @media (max-width: 760px) {
-  .kpi-grid {
+  .kpi-grid,
+  .metrics-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .pipeline-board,

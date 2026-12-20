@@ -34,6 +34,7 @@ from app.integrations.kipps_client import (
 )
 from app.models.schemas import InboundMessageEvent, KippsContact, LeadStage
 from app.services.business_actions import BusinessActionsService
+from app.services.catalog_service import load_catalogue
 from app.services.dashboard_service import (
     PaymentVerificationRequiredError,
     _serialize_appointment,
@@ -684,6 +685,16 @@ class ResolveEscalationRequest(BaseModel):
     next_stage: LeadStage = LeadStage.NEGOTIATION
     payment_verified: Optional[bool] = None
     payment_reference: Optional[str] = None
+
+
+@router.post("/catalog/sync")
+def sync_catalog() -> dict[str, Any]:
+    """Force-refresh catalogue from CATALOG_SHEET_CSV_URL (bypassing TTL) or reload local JSON."""
+    items, status = load_catalogue(settings=get_settings(), force_refresh=True)
+    return {
+        **status,
+        "skus": [item.sku for item in items],
+    }
 
 
 @router.get("/dashboard/overview")

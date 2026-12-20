@@ -26,9 +26,11 @@
         <div class="status-pills">
           <span id="kipps-mode-pill" class="pill pill-neutral">Sandbox Mode</span>
           <span id="llm-mode-pill" class="pill pill-neutral">AI Ready</span>
+          <span id="catalog-source-pill" class="pill pill-neutral">Local JSON</span>
           <span id="credits-pill" class="pill pill-indigo">Live Quota: 0 / 50</span>
         </div>
         <div class="action-buttons">
+          <button id="btn-sync-catalog" class="btn btn-outline" type="button">Sync Catalogue</button>
           <button id="btn-seed" class="btn btn-primary" type="button">Seed Demo Data</button>
           <button id="btn-reset" class="btn btn-outline" type="button">Reset</button>
           <button id="btn-refresh" class="btn btn-outline" type="button">Refresh</button>
@@ -76,6 +78,30 @@
         <span class="kpi-label">Conversion Rate</span>
         <strong id="kpi-conversion-rate" class="kpi-value">0.0%</strong>
         <span id="kpi-pipeline-value" class="kpi-sub tabular">Pipeline: ₹0</span>
+      </article>
+    </section>
+
+    <!-- Row 2: Live Operations Metrics Strip -->
+    <section class="metrics-strip" aria-label="Live Operations Metrics">
+      <article class="metric-card">
+        <span class="kpi-label">Median Time to Quote</span>
+        <strong id="metric-ttq" class="metric-value tabular">—</strong>
+        <span class="kpi-sub">First inbound msg → first quote</span>
+      </article>
+      <article class="metric-card">
+        <span class="kpi-label">Quotes Sent</span>
+        <strong id="metric-quotes-total" class="metric-value tabular">0</strong>
+        <span id="metric-quotes-sub" class="kpi-sub tabular">0 issued • 0 pending • 0 paid • ₹0</span>
+      </article>
+      <article class="metric-card">
+        <span class="kpi-label">Follow-up Recovery</span>
+        <strong id="metric-recovery-rate" class="metric-value tabular">—</strong>
+        <span id="metric-recovery-sub" class="kpi-sub tabular">0 / 0 followed-up contacts</span>
+      </article>
+      <article class="metric-card" title="Estimated from real DB assistant turn counts and logged live Kipps API calls.">
+        <span class="kpi-label">Est. Cost / Convo</span>
+        <strong id="metric-cost-convo" class="metric-value tabular">₹0.00 • 0.00 cr</strong>
+        <span id="metric-cost-sub" class="kpi-sub tabular">Avg 0.00 turns • est. from DB counts</span>
       </article>
     </section>
 

@@ -2,10 +2,366 @@
 
 from __future__ import annotations
 
+import csv
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+import io
+import logging
 import re
-from typing import Optional, Sequence
+import threading
+import time
+from typing import Any, Callable, Optional, Sequence
 
-from app.core.config import CatalogueItem
+import httpx
+
+from app.core.config import (
+    BusinessConfig,
+    CatalogueItem,
+    Settings,
+    get_settings,
+    load_business_config,
+)
+
+logger = logging.getLogger(__name__)
+
+_REQUIRED_CSV_COLUMNS = (
+    "sku",
+    "name",
+    "category",
+    "unit_price_inr",
+    "stock_qty",
+    "bulk_min_qty",
+    "bulk_discount_pct",
+)
+
+
+class _CatalogCacheState:
+    """Thread-safe in-memory cache for Google Sheet CSV catalogue snapshots."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.items: Optional[list[CatalogueItem]] = None
+        self.url: str = ""
+        self.source: str = "local_fallback"
+        self.last_synced_at: Optional[str] = None
+        self.fetched_monotonic: float = 0.0
+        self.cache_ttl_seconds: int = 60
+        self.last_error: str = ""
+
+    def reset(self) -> None:
+        with self._lock:
+            self.items = None
+            self.url = ""
+            self.source = "local_fallback"
+            self.last_synced_at = None
+            self.fetched_monotonic = 0.0
+            self.cache_ttl_seconds = 60
+            self.last_error = ""
+
+    def get_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "items": list(self.items) if self.items is not None else None,
+                "url": self.url,
+                "source": self.source,
+                "last_synced_at": self.last_synced_at,
+                "fetched_monotonic": self.fetched_monotonic,
+                "cache_ttl_seconds": self.cache_ttl_seconds,
+                "last_error": self.last_error,
+            }
+
+    def set_sheet_success(
+        self,
+        url: str,
+        items: list[CatalogueItem],
+        ttl_seconds: int,
+        synced_at: str,
+        fetched_monotonic: float,
+    ) -> None:
+        with self._lock:
+            self.items = list(items)
+            self.url = url
+            self.source = "google_sheet"
+            self.last_synced_at = synced_at
+            self.fetched_monotonic = fetched_monotonic
+            self.cache_ttl_seconds = ttl_seconds
+            self.last_error = ""
+
+    def set_error(
+        self,
+        url: str,
+        error_msg: str,
+        ttl_seconds: int,
+        keep_existing_sheet: bool,
+    ) -> None:
+        with self._lock:
+            self.cache_ttl_seconds = ttl_seconds
+            self.last_error = error_msg
+            if not keep_existing_sheet:
+                self.url = url
+                self.source = "local_fallback"
+                self.items = None
+
+
+_CATALOG_CACHE = _CatalogCacheState()
+
+
+def reset_catalog_cache() -> None:
+    """Clear the in-memory Google Sheet catalog cache (intended for tests)."""
+    _CATALOG_CACHE.reset()
+
+
+def parse_catalog_csv(csv_text: str) -> list[CatalogueItem]:
+    """Parse and strictly validate a published Google Sheet CSV into CatalogueItem entries."""
+    cleaned = (csv_text or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        raise ValueError("Catalogue CSV is empty")
+
+    reader = csv.DictReader(io.StringIO(cleaned))
+    if not reader.fieldnames:
+        raise ValueError("Catalogue CSV is missing a header row")
+
+    normalized_headers = {str(h).strip().lower() for h in reader.fieldnames if h}
+    missing = [col for col in _REQUIRED_CSV_COLUMNS if col not in normalized_headers]
+    if missing:
+        raise ValueError(f"Catalogue CSV missing required columns: {', '.join(missing)}")
+    if "dispatch_days" not in normalized_headers and "lead_time_days" not in normalized_headers:
+        raise ValueError("Catalogue CSV missing required column: dispatch_days (or lead_time_days)")
+
+    items: list[CatalogueItem] = []
+    seen_skus: set[str] = set()
+
+    for row_num, raw_row in enumerate(reader, start=2):
+        row = {
+            str(k).strip().lower(): (v.strip() if isinstance(v, str) else "")
+            for k, v in raw_row.items()
+            if k is not None
+        }
+        if not any(row.values()):
+            continue
+
+        sku = row.get("sku", "")
+        name = row.get("name", "")
+        category = row.get("category", "")
+        if not sku or not name or not category:
+            raise ValueError(f"Row {row_num}: sku, name, and category must be non-empty")
+        if sku.lower() in seen_skus:
+            raise ValueError(f"Row {row_num}: duplicate SKU {sku!r}")
+
+        try:
+            unit_price = Decimal(row["unit_price_inr"].replace(",", ""))
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(f"Row {row_num}: invalid unit_price_inr {row.get('unit_price_inr')!r}") from exc
+        if unit_price < 0:
+            raise ValueError(f"Row {row_num}: unit_price_inr must be >= 0")
+
+        try:
+            stock_qty = int(row["stock_qty"].replace(",", ""))
+            bulk_min_qty = int(row["bulk_min_qty"].replace(",", ""))
+            bulk_discount_pct = float(row["bulk_discount_pct"].replace("%", "").strip())
+            raw_days = row.get("dispatch_days") or row.get("lead_time_days") or "0"
+            dispatch_days = int(raw_days)
+        except ValueError as exc:
+            raise ValueError(f"Row {row_num}: invalid numeric field ({exc})") from exc
+
+        if stock_qty < 0:
+            raise ValueError(f"Row {row_num}: stock_qty must be >= 0")
+        if bulk_min_qty < 1:
+            raise ValueError(f"Row {row_num}: bulk_min_qty must be >= 1")
+        if bulk_discount_pct < 0.0 or bulk_discount_pct > 100.0:
+            raise ValueError(f"Row {row_num}: bulk_discount_pct must be between 0 and 100")
+        if dispatch_days < 0:
+            raise ValueError(f"Row {row_num}: dispatch_days must be >= 0")
+
+        raw_aliases = row.get("aliases", "")
+        aliases = [
+            a.strip()
+            for a in re.split(r"[,;|]+", raw_aliases)
+            if a.strip()
+        ]
+
+        seen_skus.add(sku.lower())
+        items.append(
+            CatalogueItem(
+                sku=sku,
+                name=name,
+                category=category,
+                unit_price_inr=unit_price,
+                stock_qty=stock_qty,
+                bulk_min_qty=bulk_min_qty,
+                bulk_discount_pct=bulk_discount_pct,
+                lead_time_days=dispatch_days,
+                aliases=aliases,
+            )
+        )
+
+    if not items:
+        raise ValueError("Catalogue CSV contained no valid SKU rows")
+    return items
+
+
+def _build_status_dict(
+    *,
+    source: str,
+    last_synced_at: Optional[str],
+    sku_count: int,
+    cache_ttl_seconds: int,
+    last_error: str,
+) -> dict[str, Any]:
+    return {
+        "source": source,
+        "last_synced_at": last_synced_at,
+        "sku_count": sku_count,
+        "cache_ttl_seconds": cache_ttl_seconds,
+        "last_error": last_error,
+    }
+
+
+def load_catalogue(
+    settings: Optional[Settings] = None,
+    business_config: Optional[BusinessConfig] = None,
+    force_refresh: bool = False,
+    http_client: Optional[httpx.Client] = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[list[CatalogueItem], dict[str, Any]]:
+    """Load catalogue from Google Sheet CSV (with TTL caching) or resilient local JSON fallback."""
+    cfg = settings or get_settings()
+    sheet_url = (cfg.CATALOG_SHEET_CSV_URL or "").strip()
+    ttl_seconds = max(0, int(cfg.CATALOG_CACHE_TTL_SECONDS))
+
+    if not sheet_url:
+        local_cfg = business_config or load_business_config()
+        local_items = list(local_cfg.catalogue)
+        synced_at = datetime.now(timezone.utc).isoformat()
+        status = _build_status_dict(
+            source="local_fallback",
+            last_synced_at=synced_at,
+            sku_count=len(local_items),
+            cache_ttl_seconds=ttl_seconds,
+            last_error="",
+        )
+        return local_items, status
+
+    snap = _CATALOG_CACHE.get_snapshot()
+    now_mono = clock()
+    has_fresh_cache = (
+        not force_refresh
+        and snap["items"] is not None
+        and snap["url"] == sheet_url
+        and snap["source"] == "google_sheet"
+        and ttl_seconds > 0
+        and (now_mono - float(snap["fetched_monotonic"])) < ttl_seconds
+    )
+    if has_fresh_cache:
+        cached_items = snap["items"]
+        assert cached_items is not None
+        return cached_items, _build_status_dict(
+            source="google_sheet",
+            last_synced_at=snap["last_synced_at"],
+            sku_count=len(cached_items),
+            cache_ttl_seconds=ttl_seconds,
+            last_error=snap["last_error"],
+        )
+
+    try:
+        if http_client is not None:
+            resp = http_client.get(sheet_url, timeout=5.0, follow_redirects=True)
+        else:
+            resp = httpx.get(sheet_url, timeout=5.0, follow_redirects=True)
+        resp.raise_for_status()
+        parsed_items = parse_catalog_csv(resp.text)
+    except Exception as exc:
+        err_msg = str(exc).strip() or type(exc).__name__
+        logger.warning("Google Sheet catalog sync failed (%s): %s", sheet_url, err_msg)
+        if snap["items"] is not None and snap["url"] == sheet_url and snap["source"] == "google_sheet":
+            _CATALOG_CACHE.set_error(
+                sheet_url, err_msg, ttl_seconds, keep_existing_sheet=True
+            )
+            cached_items = snap["items"]
+            return cached_items, _build_status_dict(
+                source="google_sheet",
+                last_synced_at=snap["last_synced_at"],
+                sku_count=len(cached_items),
+                cache_ttl_seconds=ttl_seconds,
+                last_error=err_msg,
+            )
+
+        _CATALOG_CACHE.set_error(
+            sheet_url, err_msg, ttl_seconds, keep_existing_sheet=False
+        )
+        local_cfg = business_config or load_business_config()
+        local_items = list(local_cfg.catalogue)
+        return local_items, _build_status_dict(
+            source="local_fallback",
+            last_synced_at=snap["last_synced_at"],
+            sku_count=len(local_items),
+            cache_ttl_seconds=ttl_seconds,
+            last_error=err_msg,
+        )
+
+    synced_at = datetime.now(timezone.utc).isoformat()
+    _CATALOG_CACHE.set_sheet_success(
+        url=sheet_url,
+        items=parsed_items,
+        ttl_seconds=ttl_seconds,
+        synced_at=synced_at,
+        fetched_monotonic=now_mono,
+    )
+    return parsed_items, _build_status_dict(
+        source="google_sheet",
+        last_synced_at=synced_at,
+        sku_count=len(parsed_items),
+        cache_ttl_seconds=ttl_seconds,
+        last_error="",
+    )
+
+
+def get_active_business_config(
+    settings: Optional[Settings] = None,
+    business_config: Optional[BusinessConfig] = None,
+    force_refresh: bool = False,
+    http_client: Optional[httpx.Client] = None,
+) -> BusinessConfig:
+    """Return BusinessConfig with catalogue loaded from Google Sheet CSV (or local fallback)."""
+    if business_config is not None:
+        return business_config
+    base_cfg = load_business_config()
+    items, _status = load_catalogue(
+        settings=settings,
+        business_config=base_cfg,
+        force_refresh=force_refresh,
+        http_client=http_client,
+    )
+    return base_cfg.model_copy(update={"catalogue": items})
+
+
+def get_catalog_status(
+    settings: Optional[Settings] = None,
+    business_config: Optional[BusinessConfig] = None,
+) -> dict[str, Any]:
+    """Return current catalogue sync metadata without triggering unnecessary network churn."""
+    cfg = settings or get_settings()
+    sheet_url = (cfg.CATALOG_SHEET_CSV_URL or "").strip()
+    ttl_seconds = max(0, int(cfg.CATALOG_CACHE_TTL_SECONDS))
+    snap = _CATALOG_CACHE.get_snapshot()
+
+    if sheet_url and snap["items"] is not None and snap["url"] == sheet_url:
+        return _build_status_dict(
+            source=snap["source"],
+            last_synced_at=snap["last_synced_at"],
+            sku_count=len(snap["items"]),
+            cache_ttl_seconds=ttl_seconds,
+            last_error=snap["last_error"],
+        )
+
+    local_cfg = business_config or load_business_config()
+    return _build_status_dict(
+        source="local_fallback",
+        last_synced_at=snap["last_synced_at"],
+        sku_count=len(local_cfg.catalogue),
+        cache_ttl_seconds=ttl_seconds,
+        last_error=snap["last_error"] if sheet_url and snap["url"] == sheet_url else "",
+    )
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9\-\u0900-\u097f]+")
 
@@ -211,7 +567,8 @@ def _tokenize(text: str, *, include_hyphen_parts: bool = True) -> list[str]:
 
 def _item_token_sets(item: CatalogueItem) -> tuple[set[str], set[str]]:
     """Derive normalized (name_tokens, category_tokens) dynamically from a CatalogueItem."""
-    name_raw = _tokenize(item.name, include_hyphen_parts=True)
+    alias_text = " ".join(getattr(item, "aliases", None) or ())
+    name_raw = _tokenize(f"{item.name} {alias_text}", include_hyphen_parts=True)
     cat_raw = _tokenize(item.category, include_hyphen_parts=True)
 
     name_tokens = {
@@ -225,7 +582,7 @@ def _item_token_sets(item: CatalogueItem) -> tuple[set[str], set[str]]:
         if t not in _STOP_WORDS and not t.isdigit()
     }
     # Add stemmed full hyphenated compounds like 6-seater, 3-seater, 4-seat, sit-stand
-    for raw in _TOKEN_RE.findall(item.name.lower()):
+    for raw in _TOKEN_RE.findall(f"{item.name} {alias_text}".lower()):
         if "-" in raw:
             name_tokens.add(_stem_token(raw))
     return name_tokens, cat_tokens

@@ -1,0 +1,7 @@
+sku,name,category,unit_price_inr,stock_qty,bulk_min_qty,bulk_discount_pct,dispatch_days,aliases
+AFS-CHR-001,Apex ErgoPro Mesh Office Chair,Office Seating,12500,45,10,8,3,"ergonomic chair,office chair,mesh chair,seating,chair"
+AFS-DSK-002,Apex Sit-Stand Motorized Desk (150 cm x 75 cm),Workstations & Desks,28000,20,5,10,5,"standing desk,sit-stand desk,motorized desk,height adjustable desk,desk"
+AFS-TBL-003,Apex 6-Seater Teak Laminate Conference Table (240 cm),Conference & Meeting,45000,8,2,7,7,"conference table,meeting table,6 seater,6-seater table,boardroom table"
+AFS-SOF-004,Apex 3-Seater Reception Lounge Sofa (210 cm),Reception & Lounge,36000,10,3,8,7,"reception sofa,lounge sofa,3 seater sofa,3-seater,sofa"
+AFS-WKS-005,Apex 4-Seat Modular Workstation Cluster (240 cm x 120 cm),Workstations & Desks,64000,12,3,10,10,"modular workstation,workstation cluster,4 seater,4-seat workstation,cubicle"
+AFS-CAB-006,Apex Executive Steel-Wood Storage Cabinet (180 cm),Storage & Cabinets,18500,25,5,6,4,"storage cabinet,executive cabinet,cupboard,almirah,locker"

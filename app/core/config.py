@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     LLM_KEY_COOLDOWN_SECONDS: int = Field(default=60, ge=0)
     LLM_TIMEOUT_SECONDS: int = Field(default=15, ge=1)
     BUSINESS_CONFIG_PATH: str = "config/business_config.json"
+    CATALOG_SHEET_CSV_URL: str = ""
+    CATALOG_CACHE_TTL_SECONDS: int = Field(default=60, ge=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -165,6 +167,7 @@ class CatalogueItem(BaseModel):
     bulk_min_qty: int = Field(ge=1)
     bulk_discount_pct: float = Field(ge=0.0, le=100.0)
     lead_time_days: int = Field(ge=0)
+    aliases: list[str] = Field(default_factory=list)
 
 
 class SampleOrder(BaseModel):

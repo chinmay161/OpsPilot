@@ -47,6 +47,7 @@ from app.services.business_actions import BusinessActionsService
 from app.services.catalog_service import (
     catalogue_item_to_dict,
     extract_quantity_from_text,
+    get_active_business_config,
     match_catalogue_items,
     resolve_single_sku,
 )
@@ -509,7 +510,7 @@ def build_opspilot_graph(
 ):
     """Build and compile the OpsPilot LangGraph StateGraph."""
     cfg_settings = settings or get_settings()
-    biz_cfg = business_config or load_business_config()
+    biz_cfg = get_active_business_config(settings=cfg_settings, business_config=business_config)
     llm = llm_client or LLMClient(settings=cfg_settings)
 
     def _get_kipps() -> KippsClient:

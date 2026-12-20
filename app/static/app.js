@@ -143,8 +143,17 @@ function stageBadgeClass(stage) {
   }
 }
 
+function formatDuration(seconds) {
+  if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) return "—";
+  const total = Math.max(0, Math.round(Number(seconds)));
+  if (total < 60) return `${total}s`;
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
 function renderHeaderAndKpis(overview) {
-  const { business, system, kpis } = overview;
+  const { business, system, kpis, catalog_status: catalogStatus, metrics } = overview;
   document.getElementById("business-name-pill").textContent = business.name;
   document.getElementById("business-meta").textContent = `${business.industry} • ${business.city} • Currency: ${business.currency}`;
 
@@ -156,6 +165,18 @@ function renderHeaderAndKpis(overview) {
   llmPill.textContent = "AI Ready";
   llmPill.className = `pill ${system.llm_mode === "live" ? "pill-indigo" : "pill-neutral"}`;
 
+  const catalogPill = document.getElementById("catalog-source-pill");
+  if (catalogPill && catalogStatus) {
+    const isSheet = catalogStatus.source === "google_sheet";
+    catalogPill.textContent = isSheet
+      ? `Sheet Live (${catalogStatus.sku_count ?? 0})`
+      : `Local JSON (${catalogStatus.sku_count ?? 0})`;
+    catalogPill.className = `pill ${isSheet ? "pill-emerald" : "pill-neutral"}`;
+    catalogPill.title = catalogStatus.last_error
+      ? `Fallback active — last error: ${catalogStatus.last_error}`
+      : `Last synced: ${catalogStatus.last_synced_at ? formatTime(catalogStatus.last_synced_at) : "local"} (TTL ${catalogStatus.cache_ttl_seconds}s)`;
+  }
+
   document.getElementById("credits-pill").textContent = `Live Quota: ${system.kipps_live_calls_today} / ${system.kipps_daily_cap}`;
 
   document.getElementById("kpi-total-leads").textContent = kpis.total_leads;
@@ -166,6 +187,45 @@ function renderHeaderAndKpis(overview) {
   document.getElementById("kpi-ai-resolved").textContent = kpis.ai_resolved;
   document.getElementById("kpi-conversion-rate").textContent = `${kpis.conversion_rate_pct.toFixed(1)}%`;
   document.getElementById("kpi-pipeline-value").textContent = `Pipeline: ${formatInr(kpis.pipeline_value_inr)}`;
+
+  // Live Operations Metrics Strip
+  if (metrics) {
+    const ttqEl = document.getElementById("metric-ttq");
+    if (ttqEl) ttqEl.textContent = formatDuration(metrics.median_time_to_quote_seconds);
+
+    const q = metrics.quotes_sent || {};
+    const qTotalEl = document.getElementById("metric-quotes-total");
+    const qSubEl = document.getElementById("metric-quotes-sub");
+    if (qTotalEl) qTotalEl.textContent = q.total ?? 0;
+    if (qSubEl) {
+      qSubEl.textContent = `${q.issued ?? 0} issued • ${q.pending_approval ?? 0} pending • ${q.paid ?? 0} paid • ${formatInr(q.total_quoted_inr ?? 0)}`;
+    }
+
+    const rec = metrics.followup_recovery || {};
+    const recRateEl = document.getElementById("metric-recovery-rate");
+    const recSubEl = document.getElementById("metric-recovery-sub");
+    if (recRateEl) {
+      recRateEl.textContent =
+        rec.recovery_rate_pct === null || rec.recovery_rate_pct === undefined
+          ? "—"
+          : `${Number(rec.recovery_rate_pct).toFixed(1)}%`;
+    }
+    if (recSubEl) {
+      recSubEl.textContent = `${rec.recovered_contacts ?? 0} / ${rec.followed_up_contacts ?? 0} followed-up contacts`;
+    }
+
+    const cost = metrics.cost_per_conversation || {};
+    const costValEl = document.getElementById("metric-cost-convo");
+    const costSubEl = document.getElementById("metric-cost-sub");
+    if (costValEl) {
+      costValEl.textContent = `₹${Number(cost.estimated_inr_per_convo ?? 0).toFixed(2)} • ${Number(cost.estimated_kipps_credits_per_convo ?? 0).toFixed(2)} cr`;
+    }
+    if (costSubEl) {
+      const basisLabel =
+        cost.credits_basis === "actual_logged" ? "actual Kipps logs" : "est. 0.35 cr/turn";
+      costSubEl.textContent = `Avg ${Number(cost.avg_turns_per_conversation ?? 0).toFixed(2)} turns • ${basisLabel} (${cost.total_ai_turns ?? 0} AI turns)`;
+    }
+  }
 }
 
 function renderPipeline(overview) {
@@ -770,6 +830,30 @@ function wireEvents() {
       showToast(err.message, "error");
     }
   };
+
+  document.getElementById("btn-sync-catalog")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-sync-catalog");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/catalog/sync", { method: "POST" });
+      if (res.last_error) {
+        showToast(
+          `Catalogue sync warning (${res.source}, ${res.sku_count} SKUs): ${res.last_error}`,
+          "error"
+        );
+      } else {
+        showToast(
+          `Catalogue synced from ${res.source === "google_sheet" ? "Google Sheet" : "Local JSON"} (${res.sku_count} SKUs).`,
+          "ok"
+        );
+      }
+      await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
 
   document.getElementById("btn-seed").addEventListener("click", handleSeed);
   document.getElementById("btn-empty-seed").addEventListener("click", handleSeed);

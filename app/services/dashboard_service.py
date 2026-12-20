@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 import json
 import logging
+import statistics
 from typing import Any, Optional
 
 import httpx
@@ -23,6 +25,7 @@ from app.db.models import (
     Conversation,
     FollowUp,
     KippsOutbox,
+    KippsUsageLog,
     ProcessedMessage,
     Quotation,
     utcnow,
@@ -48,6 +51,7 @@ from app.models.schemas import (
     KippsContact,
     LeadStage,
 )
+from app.services.catalog_service import get_catalog_status
 from app.services.followup_service import FollowUpService, _as_utc, _serialize_followup
 from app.services.llm_client import LLMClient
 
@@ -99,6 +103,186 @@ def _serialize_appointment(row: Appointment) -> dict[str, Any]:
         "purpose": row.purpose,
         "status": row.status,
         "created_at": _as_utc(row.created_at).isoformat(),
+    }
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    """Parse an ISO timestamp string safely into a UTC-aware datetime."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        return _as_utc(dt)
+    except ValueError:
+        return None
+
+
+_ESTIMATED_INR_PER_LLM_TURN = 0.08
+_BASELINE_CREDITS_PER_TURN = 0.35
+
+
+def _compute_operations_metrics(
+    *,
+    db: Session,
+    mirrors: list[ContactMirror],
+    conv_by_phone: dict[str, Conversation],
+    quotations: list[Quotation],
+    followups: list[FollowUp],
+) -> dict[str, Any]:
+    """Compute live operations metrics strictly from persisted database records."""
+    # 1. Median time-to-quote (first inbound customer message -> first quotation)
+    first_quote_at_by_phone: dict[str, datetime] = {}
+    for q in quotations:
+        q_dt = _as_utc(q.created_at)
+        prev = first_quote_at_by_phone.get(q.phone)
+        if prev is None or q_dt < prev:
+            first_quote_at_by_phone[q.phone] = q_dt
+
+    first_inbound_by_phone: dict[str, datetime] = {}
+    user_msg_times_by_phone: dict[str, list[datetime]] = {}
+    total_ai_turns = 0
+
+    for phone, conv in conv_by_phone.items():
+        msgs = _safe_json_loads(conv.messages_json, [])
+        if not isinstance(msgs, list):
+            continue
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "assistant" and msg.get("author") != "owner_resolution":
+                total_ai_turns += 1
+            elif role == "user":
+                ts = _parse_iso_utc(msg.get("timestamp"))
+                if ts is not None:
+                    user_msg_times_by_phone.setdefault(phone, []).append(ts)
+                    prev_in = first_inbound_by_phone.get(phone)
+                    if prev_in is None or ts < prev_in:
+                        first_inbound_by_phone[phone] = ts
+
+    ttq_deltas: list[float] = []
+    for phone, first_q in first_quote_at_by_phone.items():
+        first_in = first_inbound_by_phone.get(phone)
+        if first_in is not None:
+            delta = max(0.0, (first_q - first_in).total_seconds())
+            ttq_deltas.append(delta)
+
+    median_ttq: Optional[float] = (
+        round(float(statistics.median(ttq_deltas)), 1) if ttq_deltas else None
+    )
+
+    # 2. Quotes sent breakdown
+    quotes_issued = sum(1 for q in quotations if q.status == "ISSUED")
+    quotes_pending = sum(1 for q in quotations if q.status == "PENDING_APPROVAL")
+    quotes_paid = sum(1 for q in quotations if q.status in ("PAID", "ACCEPTED"))
+    total_quoted_inr = round(sum(float(q.total_inr) for q in quotations), 2)
+
+    # 3. Follow-up recovery rate
+    contact_by_phone: dict[str, KippsContact] = {}
+    for m in mirrors:
+        try:
+            contact_by_phone[m.phone] = KippsContact.model_validate_json(m.data_json)
+        except Exception:
+            pass
+
+    earliest_exec_fu_by_phone: dict[str, datetime] = {}
+    has_fu_by_phone: set[str] = set()
+    for fu in followups:
+        has_fu_by_phone.add(fu.phone)
+        if fu.status in (FollowUpStatus.SENT.value, FollowUpStatus.ESCALATED.value):
+            exec_dt = _as_utc(fu.executed_at or fu.created_at)
+            prev_exec = earliest_exec_fu_by_phone.get(fu.phone)
+            if prev_exec is None or exec_dt < prev_exec:
+                earliest_exec_fu_by_phone[fu.phone] = exec_dt
+
+    followed_up_phones: set[str] = set(earliest_exec_fu_by_phone.keys())
+    recovered_phones: set[str] = set()
+
+    for phone in has_fu_by_phone:
+        contact = contact_by_phone.get(phone)
+        conv = conv_by_phone.get(phone)
+        cancel_reason = (
+            str(contact.custom_fields.get("last_followup_cancel_reason") or "").strip()
+            if contact
+            else ""
+        )
+        replied_cancelled = cancel_reason == "customer_replied" and any(
+            fu.phone == phone and fu.status == FollowUpStatus.CANCELLED.value
+            for fu in followups
+        )
+        if replied_cancelled:
+            followed_up_phones.add(phone)
+
+        if phone not in followed_up_phones:
+            continue
+
+        stage_val = (
+            conv.stage
+            if conv is not None
+            else (contact.stage.value if contact else LeadStage.NEW_LEAD.value)
+        )
+        replied_after_exec = False
+        exec_cutoff = earliest_exec_fu_by_phone.get(phone)
+        if exec_cutoff is not None:
+            replied_after_exec = any(
+                ts > exec_cutoff for ts in user_msg_times_by_phone.get(phone, [])
+            )
+
+        if (
+            replied_cancelled
+            or replied_after_exec
+            or stage_val in (LeadStage.NEGOTIATION.value, LeadStage.WON.value)
+        ):
+            recovered_phones.add(phone)
+
+    fu_count = len(followed_up_phones)
+    rec_count = len(recovered_phones)
+    recovery_rate_pct: Optional[float] = (
+        round((rec_count / fu_count) * 100.0, 1) if fu_count > 0 else None
+    )
+
+    # 4. Cost / turns per conversation (strictly derived from persisted records)
+    convo_count = len(conv_by_phone)
+    avg_turns = round(total_ai_turns / convo_count, 2) if convo_count > 0 else 0.0
+    total_live_kipps_calls = sum(
+        1 for _ in db.scalars(select(KippsUsageLog.id).where(KippsUsageLog.mode == "live"))
+    )
+    if convo_count == 0:
+        est_credits_per_convo = 0.0
+        est_inr_per_convo = 0.0
+    else:
+        est_credits_per_convo = (
+            round(total_live_kipps_calls / convo_count, 2)
+            if total_live_kipps_calls > 0
+            else round(avg_turns * _BASELINE_CREDITS_PER_TURN, 2)
+        )
+        est_inr_per_convo = round(avg_turns * _ESTIMATED_INR_PER_LLM_TURN, 2)
+
+    return {
+        "median_time_to_quote_seconds": median_ttq,
+        "quotes_sent": {
+            "total": len(quotations),
+            "issued": quotes_issued,
+            "pending_approval": quotes_pending,
+            "paid": quotes_paid,
+            "total_quoted_inr": total_quoted_inr,
+        },
+        "followup_recovery": {
+            "followed_up_contacts": fu_count,
+            "recovered_contacts": rec_count,
+            "recovery_rate_pct": recovery_rate_pct,
+        },
+        "cost_per_conversation": {
+            "conversations": convo_count,
+            "total_ai_turns": total_ai_turns,
+            "avg_turns_per_conversation": avg_turns,
+            "estimated_kipps_credits_per_convo": est_credits_per_convo,
+            "credits_basis": (
+                "actual_logged" if total_live_kipps_calls > 0 else "estimated_0.35_per_turn"
+            ),
+            "estimated_inr_per_convo": est_inr_per_convo,
+            "estimated": True,
+        },
     }
 
 
@@ -326,6 +510,15 @@ def get_dashboard_overview(
                 }
             )
 
+    catalog_status = get_catalog_status(settings=cfg)
+    metrics = _compute_operations_metrics(
+        db=db,
+        mirrors=mirrors,
+        conv_by_phone=conv_by_phone,
+        quotations=quotations,
+        followups=followups,
+    )
+
     return {
         "business": {
             "name": biz_cfg.business_name,
@@ -340,6 +533,8 @@ def get_dashboard_overview(
             "kipps_live_calls_today": live_calls_today,
             "kipps_daily_cap": daily_cap,
         },
+        "catalog_status": catalog_status,
+        "metrics": metrics,
         "kpis": {
             "total_leads": total_leads,
             "qualified_leads": qualified_leads,
