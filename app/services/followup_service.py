@@ -18,7 +18,9 @@ from app.db.session import normalize_phone
 from app.integrations.kipps_client import (
     CreditLimitExceededError,
     KippsClient,
+    LiveKippsClient,
     get_kipps_client,
+    resolve_status_campaign_uuids,
 )
 
 logger = logging.getLogger(__name__)
@@ -1323,4 +1325,177 @@ class FollowUpService:
             "fallback_followup": fallback_followup,
             "cancelled_followups": cancelled_count,
             "audit_note": audit_note,
+        }
+
+    def sync_kipps_delivery_statuses(
+        self,
+        kipps_client: Optional[KippsClient] = None,
+        settings: Optional[Settings] = None,
+        campaign_uuids: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Poll Kipps `GET /campaign/whatsapp-status/{campaign_uuid}/` and replay receipts idempotently."""
+        cfg = settings or get_settings()
+        client = kipps_client or self.kipps_client
+        uuids = resolve_status_campaign_uuids(cfg, explicit_uuids=campaign_uuids)
+
+        # Preload local UUID -> phone mappings from KippsOutbox and ContactMirror
+        outbox_uuid_map: dict[str, str] = {}
+        for ob in self.db.scalars(select(KippsOutbox).order_by(KippsOutbox.id.desc())):
+            try:
+                payload = json.loads(ob.payload_json or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            candidates: list[Any] = [
+                payload.get("uuid"),
+                payload.get("lead_id"),
+                payload.get("lead_uuid"),
+                payload.get("contact_id"),
+            ]
+            resp_ids = payload.get("response_ids")
+            if isinstance(resp_ids, dict):
+                candidates.extend(
+                    resp_ids.get(k) for k in ("uuid", "lead_id", "lead_uuid", "contact_id")
+                )
+            for cid in candidates:
+                cstr = str(cid or "").strip()
+                if cstr and cstr not in outbox_uuid_map:
+                    outbox_uuid_map[cstr] = ob.phone
+
+        mirror_uuid_map: dict[str, str] = {}
+        for row in self.db.scalars(select(ContactMirror)):
+            mid = (row.kipps_contact_id or "").strip()
+            if mid:
+                mirror_uuid_map[mid] = row.phone
+
+        remote_uuid_cache: dict[str, Optional[str]] = {}
+        records_seen = 0
+        processed = 0
+        read_events = 0
+        replied_events = 0
+        failed_events = 0
+        unmatched = 0
+        errors: list[dict[str, str]] = []
+
+        for camp_uuid in uuids:
+            items = client.fetch_campaign_whatsapp_statuses(camp_uuid)
+            err = getattr(client, "last_status_error", None)
+            if err:
+                errors.append({"campaign_uuid": camp_uuid, "error": str(err)})
+                continue
+
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                records_seen += 1
+
+                ws_obj = (
+                    item.get("whatsapp_message_status")
+                    if isinstance(item.get("whatsapp_message_status"), dict)
+                    else {}
+                )
+                raw_status = (
+                    ws_obj.get("delivery_status")
+                    or item.get("delivery_status")
+                    or item.get("status")
+                    or ""
+                )
+                raw_status_str = str(raw_status).strip()
+                if not raw_status_str:
+                    continue
+
+                raw_ts = (
+                    ws_obj.get("created_at")
+                    or item.get("created_at")
+                    or item.get("timestamp")
+                )
+                event_ts: Optional[datetime] = None
+                if isinstance(raw_ts, str) and raw_ts.strip():
+                    try:
+                        event_ts = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                    except ValueError:
+                        event_ts = None
+
+                error_msg = ws_obj.get("error_message") or item.get("error_message")
+                item_uuid = str(
+                    item.get("uuid")
+                    or item.get("lead_uuid")
+                    or item.get("lead_id")
+                    or item.get("contact_id")
+                    or ""
+                ).strip()
+
+                # Deterministic 4-step phone resolution chain
+                resolved_phone: Optional[str] = None
+                contact_obj = item.get("contact") if isinstance(item.get("contact"), dict) else {}
+                for direct in (
+                    item.get("phone"),
+                    item.get("phone_number"),
+                    contact_obj.get("phone_number"),
+                    contact_obj.get("phone"),
+                ):
+                    if isinstance(direct, str) and direct.strip():
+                        try:
+                            resolved_phone = normalize_phone(direct.strip())
+                            break
+                        except ValueError:
+                            continue
+
+                if not resolved_phone and item_uuid:
+                    resolved_phone = outbox_uuid_map.get(item_uuid)
+
+                if not resolved_phone and item_uuid:
+                    resolved_phone = mirror_uuid_map.get(item_uuid)
+
+                if (
+                    not resolved_phone
+                    and item_uuid
+                    and isinstance(client, LiveKippsClient)
+                ):
+                    if item_uuid not in remote_uuid_cache:
+                        remote_uuid_cache[item_uuid] = client.fetch_contact_phone_by_uuid(
+                            item_uuid
+                        )
+                    resolved_phone = remote_uuid_cache[item_uuid]
+
+                if not resolved_phone:
+                    unmatched += 1
+                    continue
+
+                try:
+                    res = self.handle_delivery_status(
+                        phone=resolved_phone,
+                        status=raw_status_str,
+                        campaign_id=camp_uuid,
+                        message_id=item_uuid or None,
+                        timestamp=event_ts,
+                        error_message=str(error_msg) if error_msg else None,
+                        settings=cfg,
+                    )
+                except ValueError as exc:
+                    errors.append(
+                        {"campaign_uuid": camp_uuid, "error": str(exc)}
+                    )
+                    continue
+
+                processed += 1
+                norm_st = res["delivery_status"]
+                if norm_st == "READ":
+                    read_events += 1
+                elif norm_st == "REPLIED":
+                    replied_events += 1
+                elif norm_st == "FAILED":
+                    failed_events += 1
+
+        return {
+            "mode": cfg.KIPPS_MODE,
+            "campaigns_polled": uuids,
+            "records_seen": records_seen,
+            "processed": processed,
+            "read_events": read_events,
+            "replied_events": replied_events,
+            "failed_events": failed_events,
+            "unmatched": unmatched,
+            "errors": errors,
         }

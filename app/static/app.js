@@ -895,6 +895,32 @@ function wireEvents() {
   });
 
   document.getElementById("btn-refresh").addEventListener("click", () => refreshDashboard());
+  document.getElementById("btn-sync-delivery-status")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-sync-delivery-status");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/followups/sync-delivery-status", { method: "POST" });
+      if (Array.isArray(res.errors) && res.errors.length > 0 && res.processed === 0) {
+        showToast(
+          `Delivery status sync failed (${res.errors.length} error(s)): ${res.errors[0].error}`,
+          "error"
+        );
+      } else {
+        const highlights = [];
+        if (res.read_events) highlights.push(`${res.read_events} READ`);
+        if (res.replied_events) highlights.push(`${res.replied_events} REPLIED`);
+        if (res.failed_events) highlights.push(`${res.failed_events} FAILED`);
+        const suffix = highlights.length ? ` (${highlights.join(", ")})` : "";
+        showToast(`Synced ${res.processed ?? 0} delivery events${suffix}.`, "ok");
+      }
+      await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
   document.getElementById("btn-run-due").addEventListener("click", async () => {
     try {
       const res = await apiFetch("/api/v1/followups/run-due", { method: "POST" });

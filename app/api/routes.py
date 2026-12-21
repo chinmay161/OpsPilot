@@ -767,6 +767,10 @@ class RunDueFollowupsRequest(BaseModel):
     now: Optional[datetime] = None
 
 
+class SyncDeliveryStatusRequest(BaseModel):
+    campaign_uuids: Optional[list[str]] = None
+
+
 @router.get("/followups")
 def list_followups(
     phone: Optional[str] = Query(default=None),
@@ -804,6 +808,24 @@ def run_due_followups(
     svc = FollowUpService(db=db, kipps_client=kipps_client)
     receipts = svc.run_due_followups(now=effective_now)
     return {"executed": _to_json_safe(receipts), "count": len(receipts)}
+
+
+@router.post("/followups/sync-delivery-status")
+def sync_delivery_statuses(
+    payload: Optional[SyncDeliveryStatusRequest] = Body(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Poll Kipps `GET /campaign/whatsapp-status/{campaign_uuid}/` and replay receipts."""
+    settings = get_settings()
+    kipps_client = get_kipps_client(db, settings=settings)
+    svc = FollowUpService(db=db, kipps_client=kipps_client)
+    explicit = payload.campaign_uuids if payload is not None else None
+    result = svc.sync_kipps_delivery_statuses(
+        kipps_client=kipps_client,
+        settings=settings,
+        campaign_uuids=explicit,
+    )
+    return _to_json_safe(result)
 
 
 @router.post("/demo/fast-forward/{phone}")

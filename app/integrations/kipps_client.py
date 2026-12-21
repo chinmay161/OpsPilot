@@ -52,6 +52,92 @@ def render_escalation_template_text(
     )
 
 
+_CAMPAIGN_WEBHOOK_UUID_RE = re.compile(
+    r"/campaign/webhook/([0-9a-zA-Z_-]+)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def extract_campaign_uuid_from_webhook_url(url: str) -> Optional[str]:
+    """Extract `{campaign_uuid}` from a Kipps campaign webhook URL."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return None
+    match = _CAMPAIGN_WEBHOOK_UUID_RE.search(cleaned)
+    return match.group(1) if match else None
+
+
+def resolve_status_campaign_uuids(
+    settings: Settings,
+    explicit_uuids: Optional[list[str]] = None,
+) -> list[str]:
+    """Collect unique campaign UUIDs from explicit list, webhook URLs, and KIPPS_STATUS_CAMPAIGN_UUIDS."""
+    if explicit_uuids is not None:
+        return list(
+            dict.fromkeys(str(u).strip() for u in explicit_uuids if str(u).strip())
+        )
+    found: list[str] = []
+    for url in (
+        settings.KIPPS_FOLLOWUP_WEBHOOK_URL,
+        settings.KIPPS_HANDOFF_CAMPAIGN_WEBHOOK_URL,
+    ):
+        extracted = extract_campaign_uuid_from_webhook_url(url)
+        if extracted:
+            found.append(extracted)
+    raw_extra = (settings.KIPPS_STATUS_CAMPAIGN_UUIDS or "").strip()
+    if raw_extra:
+        found.extend(part.strip() for part in raw_extra.split(",") if part.strip())
+    return list(dict.fromkeys(found))
+
+
+def _extract_campaign_response_ids(body: Any) -> dict[str, str]:
+    """Defensively extract any lead/contact/campaign IDs from a campaign webhook JSON response."""
+    ids: dict[str, str] = {}
+    id_keys = ("uuid", "lead_id", "lead_uuid", "contact_id", "campaign_id", "campaign_uuid")
+
+    def _scan(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for k in id_keys:
+                val = obj.get(k)
+                if val is not None and str(val).strip() and k not in ids:
+                    ids[k] = str(val).strip()
+            for nested_key in ("data", "lead", "contact"):
+                if isinstance(obj.get(nested_key), dict):
+                    _scan(obj[nested_key])
+            if isinstance(obj.get("results"), list) and obj["results"]:
+                _scan(obj["results"][0])
+        elif isinstance(obj, list) and obj:
+            _scan(obj[0])
+
+    _scan(body)
+    return ids
+
+
+def _backfill_contact_mirror_id(
+    db: Session, norm_phone: str, candidate_id: Optional[str]
+) -> None:
+    """Backfill ContactMirror.kipps_contact_id if blank (or upgrade placeholder to UUID)."""
+    clean_id = (candidate_id or "").strip()
+    if not clean_id:
+        return
+    row = db.get(ContactMirror, norm_phone)
+    if row is None:
+        return
+    current = (row.kipps_contact_id or "").strip()
+    if not current or (not _is_valid_uuid(current) and _is_valid_uuid(clean_id)):
+        row.kipps_contact_id = clean_id
+        try:
+            contact = KippsContact.model_validate_json(row.data_json)
+            if not contact.contact_id or (
+                not _is_valid_uuid(contact.contact_id) and _is_valid_uuid(clean_id)
+            ):
+                row.data_json = contact.model_copy(
+                    update={"contact_id": clean_id}
+                ).model_dump_json()
+        except Exception:
+            pass
+
+
 class CreditLimitExceededError(RuntimeError):
     """Raised when live Kipps API calls reach the configured daily UTC limit."""
 
@@ -231,10 +317,17 @@ def _update_mirror_stage_and_tags(
 class MockKippsClient:
     """SQLite/Postgres-backed mock Kipps client using ContactMirror and an inspectable outbox."""
 
-    def __init__(self, db: Session, settings: Optional[Settings] = None) -> None:
+    def __init__(
+        self,
+        db: Session,
+        settings: Optional[Settings] = None,
+        mock_statuses: Optional[dict[str, list[dict[str, Any]]]] = None,
+    ) -> None:
         self.db = db
         self.settings = settings or get_settings()
         self.outbox: list[dict[str, Any]] = []
+        self.mock_statuses: dict[str, list[dict[str, Any]]] = dict(mock_statuses or {})
+        self.last_status_error: Optional[str] = None
 
     def _log_usage(self, action: str, phone: str) -> None:
         self.db.add(
@@ -350,6 +443,15 @@ class MockKippsClient:
             "mode": "mock",
             "credits_consumed": 0,
         }
+
+    def fetch_campaign_whatsapp_statuses(
+        self, campaign_uuid: str
+    ) -> list[dict[str, Any]]:
+        self.last_status_error = None
+        return list(self.mock_statuses.get(campaign_uuid, []))
+
+    def fetch_contact_phone_by_uuid(self, contact_uuid: str) -> Optional[str]:
+        return None
 
 
 _PLACEHOLDER_PHONE_DIGITS = frozenset({"919876543210", "9876543210"})
@@ -614,6 +716,7 @@ class LiveKippsClient:
         self.http_client = http_client or httpx.Client(timeout=10.0)
         self._remote_checked_phones: set[str] = set()
         self._remote_phone_formats: dict[str, str] = {}
+        self.last_status_error: Optional[str] = None
 
     @property
     def base_url(self) -> str:
@@ -1297,12 +1400,47 @@ class LiveKippsClient:
             pdf_url=pdf_url if pdf_url is not None else quote_meta["pdf_url"],
             contact_name=(contact.name if contact and contact.name else "Customer"),
         )
-        return self._post_webhook(
+        res = self._post_webhook(
             self.settings.KIPPS_FOLLOWUP_WEBHOOK_URL,
             "whatsapp_send",
             norm_phone,
             payload,
         )
+        response_ids = _extract_campaign_response_ids(res.get("response"))
+        campaign_uuid = extract_campaign_uuid_from_webhook_url(
+            self.settings.KIPPS_FOLLOWUP_WEBHOOK_URL
+        )
+        outbox_entry: dict[str, Any] = {
+            "channel": "whatsapp",
+            "phone": norm_phone,
+            "text": text,
+            "requires_template": bool(requires_template),
+            "template_name": template_name or "",
+            "status": "SENT",
+            "delivery_status": "SENT",
+            "http_status": res.get("http_status"),
+            "campaign_uuid": campaign_uuid or response_ids.get("campaign_uuid") or "",
+            "response_ids": response_ids,
+            **response_ids,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        self.db.add(
+            KippsOutbox(
+                mode="live",
+                channel="whatsapp",
+                phone=norm_phone,
+                payload_json=json.dumps(outbox_entry, ensure_ascii=False),
+            )
+        )
+        backfill_id = (
+            response_ids.get("contact_id")
+            or response_ids.get("uuid")
+            or response_ids.get("lead_id")
+            or response_ids.get("lead_uuid")
+        )
+        _backfill_contact_mirror_id(self.db, norm_phone, backfill_id)
+        self.db.commit()
+        return res
 
     def send_handoff_campaign_update(
         self,
@@ -1453,6 +1591,8 @@ class LiveKippsClient:
             self.db.commit()
             return err_entry
 
+        response_ids = _extract_campaign_response_ids(res.get("response"))
+        campaign_uuid = extract_campaign_uuid_from_webhook_url(campaign_url)
         sent_entry: dict[str, Any] = {
             "channel": "whatsapp",
             "phone": norm_phone,
@@ -1461,7 +1601,11 @@ class LiveKippsClient:
             "template_name": template_name,
             "template_params": params,
             "status": "SENT",
+            "delivery_status": "SENT",
             "http_status": res.get("http_status"),
+            "campaign_uuid": campaign_uuid or response_ids.get("campaign_uuid") or "",
+            "response_ids": response_ids,
+            **response_ids,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         self.db.add(
@@ -1472,6 +1616,13 @@ class LiveKippsClient:
                 payload_json=json.dumps(sent_entry, ensure_ascii=False),
             )
         )
+        backfill_id = (
+            response_ids.get("contact_id")
+            or response_ids.get("uuid")
+            or response_ids.get("lead_id")
+            or response_ids.get("lead_uuid")
+        )
+        _backfill_contact_mirror_id(self.db, norm_phone, backfill_id)
         self.db.commit()
         return {
             **res,
@@ -1581,6 +1732,62 @@ class LiveKippsClient:
             "whatsapp_integration_allowed": org.get("whatsapp_integration_allowed"),
             "plan_name": org.get("plan_name"),
         }
+
+    def fetch_campaign_whatsapp_statuses(
+        self, campaign_uuid: str
+    ) -> list[dict[str, Any]]:
+        """Poll `GET /campaign/whatsapp-status/{campaign_uuid}/` for LeadStatus delivery/read receipts."""
+        self.last_status_error = None
+        clean_uuid = (campaign_uuid or "").strip()
+        if not clean_uuid:
+            return []
+        url = f"{self.base_url}/campaign/whatsapp-status/{clean_uuid}/"
+        try:
+            resp = self._http_get(url)
+            resp.raise_for_status()
+            data: Any = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            err_msg = str(exc).strip() or type(exc).__name__
+            logger.warning(
+                "Kipps whatsapp-status polling failed for campaign %s: %s",
+                clean_uuid,
+                err_msg,
+            )
+            self.last_status_error = err_msg
+            return []
+
+        if isinstance(data, list):
+            return [row for row in data if isinstance(row, dict)]
+        if isinstance(data, dict):
+            return _extract_items_list(data)
+        return []
+
+    def fetch_contact_phone_by_uuid(self, contact_uuid: str) -> Optional[str]:
+        """Look up a Kipps contact phone number by UUID via `GET /api/v1/contacts/contacts/{uuid}/`."""
+        clean_uuid = (contact_uuid or "").strip()
+        if not clean_uuid or not _is_valid_uuid(clean_uuid):
+            return None
+        url = f"{self.base_url}/api/v1/contacts/contacts/{clean_uuid}/"
+        try:
+            resp = self._http_get(url)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            body = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "Kipps contact lookup by uuid %s failed: %s", clean_uuid, exc
+            )
+            return None
+
+        if isinstance(body, dict):
+            raw_phone = body.get("phone_number") or body.get("phone")
+            if isinstance(raw_phone, str) and raw_phone.strip():
+                try:
+                    return normalize_phone(raw_phone.strip())
+                except ValueError:
+                    return None
+        return None
 
 
 def get_kipps_client(

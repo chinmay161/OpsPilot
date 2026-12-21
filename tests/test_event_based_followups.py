@@ -301,3 +301,264 @@ def test_followup_queue_ui_renders_delivery_status_pills() -> None:
     assert "fu.delivery_status" in js
     assert "delivery-pill" in js
     assert "Silent Nudge" in js
+
+
+def test_extract_campaign_uuid_from_webhook_urls() -> None:
+    from app.core.config import Settings
+    from app.integrations.kipps_client import (
+        extract_campaign_uuid_from_webhook_url,
+        resolve_status_campaign_uuids,
+    )
+
+    fu_uuid = "11111111-2222-3333-4444-555555555555"
+    ho_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    extra_uuid = "99999999-8888-7777-6666-555555555555"
+
+    fu_url = f"https://backend.kipps.ai/campaign/webhook/{fu_uuid}/inbound/"
+    ho_url = f"https://backend.kipps.ai/campaign/webhook/{ho_uuid}/node_1/inbound/"
+
+    assert extract_campaign_uuid_from_webhook_url(fu_url) == fu_uuid
+    assert extract_campaign_uuid_from_webhook_url(ho_url) == ho_uuid
+    assert extract_campaign_uuid_from_webhook_url("https://hooks.example.com/other") is None
+    assert extract_campaign_uuid_from_webhook_url("") is None
+
+    settings = Settings(
+        DATABASE_URL="sqlite:///:memory:",
+        KIPPS_FOLLOWUP_WEBHOOK_URL=fu_url,
+        KIPPS_HANDOFF_CAMPAIGN_WEBHOOK_URL=ho_url,
+        KIPPS_STATUS_CAMPAIGN_UUIDS=f"{fu_uuid}, {extra_uuid}",
+    )
+    assert resolve_status_campaign_uuids(settings) == [fu_uuid, ho_uuid, extra_uuid]
+    assert resolve_status_campaign_uuids(settings, explicit_uuids=[extra_uuid]) == [extra_uuid]
+
+
+def test_poll_kipps_whatsapp_status_outbox_mirror_unmatched_and_500(api_app) -> None:
+    import httpx
+    from app.core.config import Settings
+    from app.db.models import ContactMirror
+    from app.integrations.kipps_client import LiveKippsClient
+    from app.models.schemas import KippsContact, LeadStage
+    from app.services.followup_service import FollowUpService
+
+    client, _outbox, SessionLocal = api_app
+
+    phone_read = "+919877110001"
+    phone_reply = "+919877110002"
+    phone_fail = "+919877110003"
+    for idx, ph in enumerate((phone_read, phone_reply, phone_fail), start=1):
+        _seed_quote_turn(client, ph, f"poll-seed-{idx}")
+
+    # Arm a DELIVERED nudge on phone_read first to verify READ upgrades without duplicating
+    client.post(
+        "/api/v1/webhooks/delivery-status",
+        json={
+            "phone": phone_read,
+            "status": "delivered",
+            "timestamp": (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(),
+        },
+    )
+
+    uuid_outbox = "10000000-0000-0000-0000-000000000001"
+    uuid_mirror = "20000000-0000-0000-0000-000000000002"
+    uuid_fail = "30000000-0000-0000-0000-000000000003"
+    uuid_unknown = "40000000-0000-0000-0000-000000000004"
+    camp_ok = "camp-ok-11111111-2222-3333-4444-555555555555"
+    camp_err = "camp-err-99999999-8888-7777-6666-555555555555"
+
+    with SessionLocal() as db:
+        # 1. phone_read mapped via KippsOutbox response metadata (lead_id / uuid)
+        db.add(
+            KippsOutbox(
+                mode="live",
+                channel="whatsapp",
+                phone=phone_read,
+                payload_json=json.dumps(
+                    {"phone": phone_read, "response_ids": {"lead_id": uuid_outbox}}
+                ),
+            )
+        )
+        # 2. phone_reply mapped via ContactMirror.kipps_contact_id
+        m_reply = db.get(ContactMirror, phone_reply)
+        assert m_reply is not None
+        m_reply.kipps_contact_id = uuid_mirror
+        # 3. phone_fail mapped via KippsOutbox top-level uuid
+        db.add(
+            KippsOutbox(
+                mode="live",
+                channel="whatsapp",
+                phone=phone_fail,
+                payload_json=json.dumps({"phone": phone_fail, "uuid": uuid_fail}),
+            )
+        )
+        db.commit()
+
+        now_iso = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if f"/campaign/whatsapp-status/{camp_ok}/" in url:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "uuid": uuid_outbox,
+                            "whatsapp_message_status": {
+                                "delivery_status": "read",
+                                "created_at": now_iso,
+                                "error_message": None,
+                            },
+                        },
+                        {
+                            "uuid": uuid_mirror,
+                            "whatsapp_message_status": {
+                                "delivery_status": "replied",
+                                "created_at": now_iso,
+                                "error_message": None,
+                            },
+                        },
+                        {
+                            "uuid": uuid_fail,
+                            "whatsapp_message_status": {
+                                "delivery_status": "delivery_failed",
+                                "created_at": now_iso,
+                                "error_message": "User opted out",
+                            },
+                        },
+                        {
+                            "uuid": uuid_unknown,
+                            "whatsapp_message_status": {
+                                "delivery_status": "read",
+                                "created_at": now_iso,
+                                "error_message": None,
+                            },
+                        },
+                    ],
+                )
+            if f"/campaign/whatsapp-status/{camp_err}/" in url:
+                return httpx.Response(500, text="Internal Server Error")
+            if f"/api/v1/contacts/contacts/{uuid_unknown}/" in url:
+                return httpx.Response(404, text="Not found")
+            return httpx.Response(200, json={"results": []})
+
+        live_settings = Settings(
+            DATABASE_URL="sqlite:///:memory:",
+            KIPPS_MODE="live",
+            KIPPS_API_KEY="poll-key",
+            KIPPS_VOICE_ENABLED=False,
+        )
+        live = LiveKippsClient(
+            db,
+            settings=live_settings,
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        svc = FollowUpService(db=db, kipps_client=live)
+        summary = svc.sync_kipps_delivery_statuses(
+            kipps_client=live,
+            settings=live_settings,
+            campaign_uuids=[camp_ok, camp_err],
+        )
+
+        assert summary["mode"] == "live"
+        assert summary["campaigns_polled"] == [camp_ok, camp_err]
+        assert summary["records_seen"] == 4
+        assert summary["processed"] == 3
+        assert summary["read_events"] == 1
+        assert summary["replied_events"] == 1
+        assert summary["failed_events"] == 1
+        assert summary["unmatched"] == 1
+        assert len(summary["errors"]) == 1
+        assert summary["errors"][0]["campaign_uuid"] == camp_err
+
+        # READ upgraded DELIVERED without creating a duplicate nudge
+        read_nudges = list(
+            db.scalars(
+                select(FollowUp).where(
+                    FollowUp.phone == phone_read,
+                    FollowUp.template_name == "opspilot_silent_buyer_nudge",
+                )
+            )
+        )
+        assert len(read_nudges) == 1
+        assert read_nudges[0].delivery_status == "READ"
+
+        # REPLIED cancelled all pending follow-ups for phone_reply
+        reply_pending = list(
+            db.scalars(
+                select(FollowUp).where(
+                    FollowUp.phone == phone_reply,
+                    FollowUp.status == FollowUpStatus.PENDING.value,
+                )
+            )
+        )
+        assert reply_pending == []
+
+        # delivery_failed queued OWNER_ALERT fallback for phone_fail
+        fail_fb = db.scalar(
+            select(FollowUp).where(
+                FollowUp.phone == phone_fail,
+                FollowUp.template_name == "opspilot_delivery_failure_fallback",
+            )
+        )
+        assert fail_fb is not None
+        assert fail_fb.channel == FollowUpChannel.OWNER_ALERT.value
+
+
+def test_sync_delivery_status_endpoint_auth_and_ui_button(
+    api_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _outbox, _SessionLocal = api_app
+    monkeypatch.setenv("OPSPILOT_API_KEY", "sync-secret")
+    monkeypatch.setenv(
+        "KIPPS_FOLLOWUP_WEBHOOK_URL",
+        "https://backend.kipps.ai/campaign/webhook/11111111-2222-3333-4444-555555555555/inbound/",
+    )
+    get_settings.cache_clear()
+
+    assert client.post("/api/v1/followups/sync-delivery-status").status_code == 401
+    resp = client.post(
+        "/api/v1/followups/sync-delivery-status",
+        headers={"X-OpsPilot-Key": "sync-secret"},
+        json={},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    for key in (
+        "mode",
+        "campaigns_polled",
+        "records_seen",
+        "processed",
+        "read_events",
+        "replied_events",
+        "failed_events",
+        "unmatched",
+        "errors",
+    ):
+        assert key in data
+    assert data["campaigns_polled"] == ["11111111-2222-3333-4444-555555555555"]
+
+    html = Path("app/static/index.html").read_text(encoding="utf-8")
+    js = Path("app/static/app.js").read_text(encoding="utf-8")
+    assert 'id="btn-sync-delivery-status"' in html
+    assert "btn-sync-delivery-status" in js
+    assert "/api/v1/followups/sync-delivery-status" in js
+
+
+def test_language_eval_overall_row_prints_aggregated_script_compliance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import evals.run_language_eval as lang_eval_mod
+
+    class FakeLLM:
+        def __init__(self, settings=None) -> None:
+            pass
+
+        def complete_text(self, sys_prompt: str, user_prompt: str) -> str:
+            if "Target language: hi\n" in user_prompt or "Target language: mr\n" in user_prompt:
+                return "नमस्ते"
+            return "Hello in Latin script"
+
+    monkeypatch.setattr(lang_eval_mod, "LLMClient", FakeLLM)
+    summary = lang_eval_mod.run_language_eval(report_path=None, live_llm=True)
+    md = summary["markdown"]
+    assert "| **OVERALL** | **45** | **45** | **100.0%** | **45/45 (100.0%)** |" in md
+
