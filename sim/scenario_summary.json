@@ -1,0 +1,101 @@
+{
+  "total_scenarios": 1050,
+  "passed": 805,
+  "failed": 245,
+  "invariant_counts": {
+    "INV-2": 235,
+    "INV-10": 20,
+    "INV-3": 15
+  },
+  "clusters": {
+    "ESCALATION_NO_TIMEOUT_REMINDER": {
+      "count": 235,
+      "examples": [
+        "SCN-0006 (abusive/en/approve/none): Escalated lead in stage=QUALIFIED has no timeout or owner reminder scheduled",
+        "SCN-0013 (abusive/hi/approve/none): Escalated lead in stage=QUALIFIED has no timeout or owner reminder scheduled",
+        "SCN-0020 (abusive/hi_latn/approve/none): Escalated lead in stage=QUALIFIED has no timeout or owner reminder scheduled"
+      ]
+    },
+    "COEXISTING_ISSUED_AND_PENDING_QUOTES": {
+      "count": 15,
+      "examples": [
+        "SCN-0036 (price_haggler/en/counter_12/none): 1 ISSUED + 1 PENDING_APPROVAL quotes coexist during counter-counter-offer",
+        "SCN-0050 (price_haggler/hi_latn/counter_12/none): 1 ISSUED + 1 PENDING_APPROVAL quotes coexist during counter-counter-offer",
+        "SCN-0064 (price_haggler/mr_latn/counter_12/none): 1 ISSUED + 1 PENDING_APPROVAL quotes coexist during counter-counter-offer"
+      ]
+    },
+    "OWNER_ACTION_NOT_IDEMPOTENT_AUDIT": {
+      "count": 10,
+      "examples": [
+        "SCN-0148 (price_haggler/hi/double_click/none): Duplicate owner call added audit entries (1 -> 2)",
+        "SCN-0162 (price_haggler/mr/double_click/none): Duplicate owner call added audit entries (1 -> 2)",
+        "SCN-0358 (price_haggler/hi/double_click/duplicate_webhook): Duplicate owner call added audit entries (1 -> 2)"
+      ]
+    },
+    "OWNER_ACTION_NOT_IDEMPOTENT_OUTBOX": {
+      "count": 10,
+      "examples": [
+        "SCN-0148 (price_haggler/hi/double_click/none): Duplicate owner call sent extra WhatsApp message(s) (3 -> 4)",
+        "SCN-0162 (price_haggler/mr/double_click/none): Duplicate owner call sent extra WhatsApp message(s) (3 -> 4)",
+        "SCN-0358 (price_haggler/hi/double_click/duplicate_webhook): Duplicate owner call sent extra WhatsApp message(s) (3 -> 4)"
+      ]
+    }
+  },
+  "targeted_probes": [
+    {
+      "probe": "wa_counter_10digit_phone_regex",
+      "bug_confirmed": false,
+      "detail": null
+    },
+    {
+      "probe": "resolve_won_payment_verified_none_bypass",
+      "bug_confirmed": false,
+      "detail": "stage=BLOCKED_400, payment_verified=False"
+    },
+    {
+      "probe": "pdf_multi_item_and_devanagari",
+      "bug_confirmed": true,
+      "detail": "Generated 2442 bytes; pdf_service.py:155 prints quote-level taxable_dec on every row and :110 replaces Devanagari with '?'"
+    },
+    {
+      "probe": "counter_offer_without_existing_quote",
+      "bug_confirmed": true,
+      "detail": "approved_quote_id=None, escalated=False, counter_pct=12.0"
+    },
+    {
+      "probe": "payment_link_for_pending_approval_quote",
+      "bug_confirmed": false,
+      "detail": "ref=None, quote_status=None, discount=None%"
+    },
+    {
+      "probe": "tool_quotation_orphan_pending_approval",
+      "bug_confirmed": true,
+      "detail": "quote=QT-A0722722, status=PENDING_APPROVAL, violations=['ORPHAN_PENDING_APPROVAL_QUOTE']"
+    },
+    {
+      "probe": "multi_pending_quotes_orphan_after_approve",
+      "bug_confirmed": false,
+      "detail": "[]"
+    },
+    {
+      "probe": "wa_won_drops_payment_reference",
+      "bug_confirmed": true,
+      "detail": "WON command with UTR999888777 saved payment_reference=None"
+    },
+    {
+      "probe": "advance_50pct_parsed_as_discount",
+      "bug_confirmed": false,
+      "detail": "discount_pct=None, escalated=False, reason=None"
+    },
+    {
+      "probe": "negotiation_ladder_full_trace",
+      "bug_confirmed": false,
+      "detail": "[{\"quote_id\": \"QT-6C5F7959\", \"discount_pct\": 18.0, \"status\": \"SUPERSEDED\", \"total_inr\": 406392.0}, {\"quote_id\": \"QT-2673D7A7\", \"discount_pct\": 12.0, \"status\": \"SUPERSEDED\", \"total_inr\": 436128.0}, {\"quote_id\": \"QT-16DDF13C\", \"discount_pct\": 15.0, \"status\": \"PAID\", \"total_inr\": 421260.0}]"
+    },
+    {
+      "probe": "yes_confirm_triggers_payment_claim_escalation",
+      "bug_confirmed": false,
+      "detail": "escalated=False, reason=None, actions=['quote_accepted', 'payment_link_generated', 'followups_scheduled:4', 'whatsapp_reply_sent']"
+    }
+  ]
+}

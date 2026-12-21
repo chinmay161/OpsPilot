@@ -1,0 +1,30 @@
+{
+  "escalation_reason_in_get_conversation": false,
+  "default_resolve_note_approved_on_lost": true,
+  "default_resolve_note_confirmed_on_lost": true,
+  "superseded_quote_styled_green": true,
+  "counter_offer_hidden_when_not_escalated": true,
+  "reset_button_has_confirm": false,
+  "hardcoded_ai_ready_pill": true,
+  "placeholder_phone_in_simulator": true,
+  "pipeline_tags_truncated_at_4": true,
+  "no_private_note_ui": true,
+  "no_custom_message_ui": true,
+  "no_reopen_lost_ui": true,
+  "no_quote_edit_ui": true,
+  "no_reassign_ui": true,
+  "no_snooze_reminder_ui": true,
+  "no_search_filter_ui": true,
+  "counter_offer_no_live_preview": true,
+  "routes_total": 22,
+  "routes_without_ui": [
+    "GET /api/v1/tools/inventory",
+    "POST /api/v1/tools/quotation",
+    "POST /api/v1/tools/appointment",
+    "GET /api/v1/tools/order-status",
+    "POST /api/v1/tools/payment-link",
+    "POST /api/v1/webhooks/delivery-status",
+    "GET /api/v1/kipps/status"
+  ],
+  "resolve_won_none_bypass_in_backend": true
+}
