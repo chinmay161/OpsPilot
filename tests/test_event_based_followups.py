@@ -124,10 +124,11 @@ def test_delivered_and_read_arm_single_nudge_and_fast_forward_fires_it(
     dlv_data = r_dlv.json()
     assert dlv_data["delivery_status"] == "DELIVERED"
     assert dlv_data["armed_followup"] is not None
-    assert dlv_data["armed_followup"]["template_name"] == "opspilot_silent_buyer_nudge"
+    # GAP-12: Reschedules existing pending Step 1 instead of spawning parallel step=0 nudge
+    assert dlv_data["armed_followup"]["step_number"] == 1
     assert dlv_data["armed_followup"]["delivery_status"] == "DELIVERED"
     assert dlv_data["armed_followup"]["delivered_at"] is not None
-    assert "[Delivery Event -> DELIVERED] Armed silent-buyer nudge (+4h if no reply)" in dlv_data["audit_note"]
+    assert "[Delivery Event -> DELIVERED] Rescheduled follow-up step 1 to +4h" in dlv_data["audit_note"]
 
     # 2. Duplicate DELIVERED + READ events do NOT spawn duplicate nudge tasks
     r_dlv_dup = client.post(
@@ -164,26 +165,33 @@ def test_delivered_and_read_arm_single_nudge_and_fast_forward_fires_it(
     )
 
     with SessionLocal() as db:
-        nudges = list(
+        step0 = list(
             db.scalars(
                 select(FollowUp).where(
                     FollowUp.phone == phone,
-                    FollowUp.template_name == "opspilot_silent_buyer_nudge",
+                    FollowUp.step_number == 0,
                 )
             )
         )
-        assert len(nudges) == 1
-        assert nudges[0].delivery_status == "READ"
-        assert nudges[0].read_at is not None
+        assert step0 == []
+        step1 = db.scalar(
+            select(FollowUp).where(
+                FollowUp.phone == phone,
+                FollowUp.step_number == 1,
+            )
+        )
+        assert step1 is not None
+        assert step1.delivery_status == "READ"
+        assert step1.read_at is not None
         conv = db.scalar(select(Conversation).where(Conversation.phone == phone))
         assert conv is not None
         msgs = json.loads(conv.messages_json)
         assert any(
-            "[Delivery Event -> DELIVERED] Armed silent-buyer nudge" in str(m.get("text"))
+            "[Delivery Event -> DELIVERED] Rescheduled follow-up step 1" in str(m.get("text"))
             for m in msgs
         )
 
-    # 3. Advancing past +4h fires the silent-buyer nudge!
+    # 3. Advancing past +4h fires the rescheduled Step 1 follow-up!
     r_due_early = client.post(
         "/api/v1/followups/run-due",
         headers={"X-OpsPilot-Key": "dlv-secret"},
@@ -199,8 +207,7 @@ def test_delivered_and_read_arm_single_nudge_and_fast_forward_fires_it(
     )
     assert r_due_after.status_code == 200
     assert r_due_after.json()["count"] == 1
-    assert r_due_after.json()["executed"][0]["step_number"] == 0
-    assert any(m.get("template_name") == "opspilot_silent_buyer_nudge" for m in outbox)
+    assert r_due_after.json()["executed"][0]["step_number"] == 1
 
 
 def test_replied_event_cancels_armed_nudge_and_increments_followup_recovery(
@@ -224,8 +231,8 @@ def test_replied_event_cancels_armed_nudge_and_increments_followup_recovery(
     assert r_rep.status_code == 200
     rep_data = r_rep.json()
     assert rep_data["delivery_status"] == "REPLIED"
-    # Cancels the 4 standard follow-ups + 1 armed silent-buyer nudge
-    assert rep_data["cancelled_followups"] == 5
+    # GAP-12: Cancels the 4 standard follow-ups (no parallel step=0 row spawned)
+    assert rep_data["cancelled_followups"] == 4
 
     with SessionLocal() as db:
         pending = list(
@@ -469,17 +476,24 @@ def test_poll_kipps_whatsapp_status_outbox_mirror_unmatched_and_500(api_app) -> 
         assert len(summary["errors"]) == 1
         assert summary["errors"][0]["campaign_uuid"] == camp_err
 
-        # READ upgraded DELIVERED without creating a duplicate nudge
-        read_nudges = list(
+        # GAP-12: READ upgraded Step 1 without spawning a parallel step=0 nudge
+        step0_rows = list(
             db.scalars(
                 select(FollowUp).where(
                     FollowUp.phone == phone_read,
-                    FollowUp.template_name == "opspilot_silent_buyer_nudge",
+                    FollowUp.step_number == 0,
                 )
             )
         )
-        assert len(read_nudges) == 1
-        assert read_nudges[0].delivery_status == "READ"
+        assert step0_rows == []
+        read_step1 = db.scalar(
+            select(FollowUp).where(
+                FollowUp.phone == phone_read,
+                FollowUp.step_number == 1,
+            )
+        )
+        assert read_step1 is not None
+        assert read_step1.delivery_status == "READ"
 
         # REPLIED cancelled all pending follow-ups for phone_reply
         reply_pending = list(

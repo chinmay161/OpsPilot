@@ -662,8 +662,17 @@ def _create_counter_offer_quotation(
     gst_inr = _q2(taxable_inr * Decimal("0.18"))
     total_inr = _q2(taxable_inr + gst_inr)
 
-    if latest_quote.status == "PENDING_APPROVAL":
-        latest_quote.status = "SUPERSEDED"
+    # GAP-14: Supersede all prior PENDING_APPROVAL and ISSUED quotes for this contact
+    prior_open_quotes = list(
+        db.scalars(
+            select(Quotation).where(
+                Quotation.phone == norm_phone,
+                Quotation.status.in_(("PENDING_APPROVAL", "ISSUED")),
+            )
+        )
+    )
+    for pq in prior_open_quotes:
+        pq.status = "SUPERSEDED"
 
     new_quote_id = f"QT-{uuid4().hex[:8].upper()}"
     revised_quote = Quotation(
@@ -708,7 +717,8 @@ def resolve_escalation(
             )
         next_stage = LeadStage.NEGOTIATION
 
-    if next_stage == LeadStage.WON and payment_verified is False:
+    # GAP-04: Strictly require payment_verified is True (reject False, None, or omitted)
+    if next_stage == LeadStage.WON and payment_verified is not True:
         raise PaymentVerificationRequiredError(
             "Cannot mark lead as WON without explicit owner payment verification (payment_verified=true)."
         )
@@ -731,7 +741,7 @@ def resolve_escalation(
     clean_ref = (payment_reference or "").strip() or None
     ref_suffix = f" [Ref: {clean_ref}]" if clean_ref else ""
 
-    # Pre-check idempotency for non-counter-offer resolutions
+    # Pre-check idempotency for both counter-offers (GAP-09) and standard resolutions
     if not is_counter_offer:
         if next_stage == LeadStage.WON:
             audit_text = f"[Owner Payment Verified -> WON]{ref_suffix} {note}"
@@ -779,6 +789,70 @@ def resolve_escalation(
                     }
     else:
         audit_text = ""
+        target_disc = _q2(Decimal(str(counter_discount_pct)))
+        if (
+            conv is not None
+            and not conv.escalated
+            and conv.stage == LeadStage.NEGOTIATION.value
+        ):
+            latest_issued = db.scalar(
+                select(Quotation)
+                .where(
+                    Quotation.phone == norm_phone,
+                    Quotation.status == "ISSUED",
+                )
+                .order_by(Quotation.created_at.desc())
+            )
+            existing_msgs = _safe_json_loads(conv.messages_json, [])
+            latest_audit = (
+                next(
+                    (
+                        m
+                        for m in reversed(existing_msgs)
+                        if isinstance(m, dict)
+                        and m.get("role") == "system"
+                        and m.get("author") == "owner"
+                    ),
+                    None,
+                )
+                if isinstance(existing_msgs, list)
+                else None
+            )
+            if (
+                latest_issued is not None
+                and _q2(Decimal(str(latest_issued.discount_pct))) == target_disc
+                and latest_audit is not None
+                and str(latest_audit.get("text") or "").startswith(
+                    "[Owner Counter-Offer -> NEGOTIATION]"
+                )
+            ):
+                existing_contact = (
+                    KippsContact.model_validate_json(mirror.data_json)
+                    if mirror is not None
+                    else None
+                )
+                return {
+                    "phone": norm_phone,
+                    "stage": LeadStage.NEGOTIATION.value,
+                    "escalated": False,
+                    "resolution_note": note,
+                    "cancelled_followups": 0,
+                    "customer_notified": False,
+                    "duplicate_ignored": True,
+                    "approved_quote_id": latest_issued.quote_id,
+                    "approved_quote_status": latest_issued.status,
+                    "counter_discount_pct": float(latest_issued.discount_pct),
+                    "pdf_url": build_quotation_pdf_url(latest_issued.quote_id, cfg),
+                    "payment_verified": False,
+                    "payment_reference": None,
+                    "notification_status": "SKIPPED_DUPLICATE",
+                    "sync_warning": None,
+                    "contact": (
+                        existing_contact.model_dump(mode="json")
+                        if existing_contact
+                        else None
+                    ),
+                }
 
     now_iso = utcnow().isoformat()
 
@@ -806,6 +880,24 @@ def resolve_escalation(
         if latest_quote is not None:
             latest_quote.status = "PAID"
             approved_quote = latest_quote
+        # GAP-08: Close any remaining orphaned PENDING_APPROVAL quotes
+        for pq in db.scalars(
+            select(Quotation).where(
+                Quotation.phone == norm_phone,
+                Quotation.status == "PENDING_APPROVAL",
+            )
+        ):
+            if approved_quote is None or pq.quote_id != approved_quote.quote_id:
+                pq.status = "SUPERSEDED"
+    elif next_stage == LeadStage.LOST:
+        # GAP-08: Reject all open PENDING_APPROVAL quotes when closing lead as LOST
+        for pq in db.scalars(
+            select(Quotation).where(
+                Quotation.phone == norm_phone,
+                Quotation.status == "PENDING_APPROVAL",
+            )
+        ):
+            pq.status = "REJECTED"
     elif next_stage == LeadStage.NEGOTIATION:
         pending_quote = db.scalar(
             select(Quotation)
@@ -816,8 +908,26 @@ def resolve_escalation(
             .order_by(Quotation.created_at.desc())
         )
         if pending_quote is not None:
+            # GAP-08 & GAP-14: Supersede all older PENDING_APPROVAL and prior ISSUED quotes
+            for other_q in db.scalars(
+                select(Quotation).where(
+                    Quotation.phone == norm_phone,
+                    Quotation.status.in_(("PENDING_APPROVAL", "ISSUED")),
+                    Quotation.quote_id != pending_quote.quote_id,
+                )
+            ):
+                other_q.status = "SUPERSEDED"
             pending_quote.status = "ISSUED"
             approved_quote = pending_quote
+    else:
+        # GAP-08: On any other owner resolution clearing escalated=False, close orphaned PENDING_APPROVAL quotes
+        for pq in db.scalars(
+            select(Quotation).where(
+                Quotation.phone == norm_phone,
+                Quotation.status == "PENDING_APPROVAL",
+            )
+        ):
+            pq.status = "SUPERSEDED"
 
     if is_counter_offer and counter_discount_pct is not None:
         disc_disp = f"{float(counter_discount_pct):g}"
@@ -1355,6 +1465,7 @@ def seed_demo_scenarios(
         phone="+919845556677",
         resolution_note="Payment received via UPI",
         next_stage=LeadStage.WON,
+        payment_verified=True,
     )
 
     overview = get_dashboard_overview(

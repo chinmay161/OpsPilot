@@ -471,7 +471,7 @@ function renderInspector(detail) {
       <div class="escalation-box">
         <h4>Human-in-the-Loop Escalation Active</h4>
         <div class="muted">${escapeHtml(summary.owner_brief || "Customer request requires owner review.")}</div>
-        <input id="resolve-note-input" type="text" style="margin-top:8px;" value="Approved by owner" placeholder="Enter resolution note..." />
+        <input id="resolve-note-input" type="text" style="margin-top:8px;" value="" placeholder="Enter resolution note (optional)..." />
         ${counterOfferHtml}
         ${paymentGateHtml}
         <div class="escalation-actions">
@@ -485,7 +485,7 @@ function renderInspector(detail) {
     ? `
       <div class="sub-card" style="margin-top:10px;">
         <div style="font-size:11.5px;font-weight:700;color:var(--subtle);text-transform:uppercase;margin-bottom:6px;">Owner Stage Controls</div>
-        <input id="resolve-note-input" type="text" value="Confirmed by owner" placeholder="Enter stage update note..." />
+        <input id="resolve-note-input" type="text" value="" placeholder="Enter stage update note (optional)..." />
         ${paymentGateHtml}
         <div class="escalation-actions">
           <button id="btn-resolve-won" class="btn btn-emerald btn-sm" type="button">Verify Payment &amp; Mark Won</button>
@@ -505,11 +505,17 @@ function renderInspector(detail) {
               : itemMeta.in_stock === true
               ? `<div class="muted">In stock • Est. dispatch: ${itemMeta.estimated_dispatch_days ?? 2}d</div>`
               : "";
+          const quoteBadgeClass =
+            q.status === "PENDING_APPROVAL"
+              ? "badge-rose"
+              : ["SUPERSEDED", "REJECTED", "EXPIRED", "CANCELLED"].includes(q.status)
+              ? "badge-neutral"
+              : "badge-emerald";
           return `
           <div class="sub-card tabular">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <strong>${escapeHtml(q.quote_id)}</strong>
-              <span class="badge ${q.status === "PENDING_APPROVAL" ? "badge-rose" : "badge-emerald"}">${escapeHtml(q.status)}</span>
+              <span class="badge ${quoteBadgeClass}">${escapeHtml(q.status)}</span>
             </div>
             <div class="muted">Subtotal: ${formatInr(q.subtotal_inr)} • Discount: ${q.discount_pct}% • 18% GST: ${formatInr(q.gst_inr)}</div>
             ${stockLine}
@@ -788,7 +794,14 @@ async function triggerVoiceOutcome(phone, outcome) {
 async function resolveLeadEscalation(phone, nextStage, options = {}) {
   if (state.resolvingEscalation) return;
   const noteInput = document.getElementById("resolve-note-input");
-  const note = (noteInput?.value || "").trim() || `Approved to ${nextStage}`;
+  const defaultNote = options.counterOffer
+    ? "Counter-offer by owner"
+    : nextStage === "LOST"
+    ? "Closed by owner"
+    : nextStage === "WON"
+    ? "Payment verified by owner"
+    : "Approved by owner";
+  const note = (noteInput?.value || "").trim() || defaultNote;
   const verifyCheckbox = document.getElementById("verify-payment-checkbox");
   const paymentRefInput = document.getElementById("payment-ref-input");
   const paymentRef = (paymentRefInput?.value || "").trim() || null;

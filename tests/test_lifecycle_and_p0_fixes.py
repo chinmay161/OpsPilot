@@ -769,7 +769,8 @@ def test_fresh_quote_does_not_inherit_stale_discount_from_history(
         llm_client=llm,
         settings=settings,
     )
-    assert t2["escalated"] is False
+    # GAP-02: Escalation from Turn 1 persists until owner resolves, while stale discount is NOT inherited
+    assert t2["escalated"] is True
     assert t2["qualification"]["intent"] == Intent.BULK_PURCHASE.value
     assert "discount_pct" not in (t2["qualification"]["extracted_entities"] or {})
     assert t2["business_action_result"]["sku"] == "AFS-DSK-002"
