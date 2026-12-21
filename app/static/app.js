@@ -221,9 +221,11 @@ function renderHeaderAndKpis(overview) {
       costValEl.textContent = `₹${Number(cost.estimated_inr_per_convo ?? 0).toFixed(2)} • ${Number(cost.estimated_kipps_credits_per_convo ?? 0).toFixed(2)} cr`;
     }
     if (costSubEl) {
-      const basisLabel =
-        cost.credits_basis === "actual_logged" ? "actual Kipps logs" : "est. 0.35 cr/turn";
-      costSubEl.textContent = `Avg ${Number(cost.avg_turns_per_conversation ?? 0).toFixed(2)} turns • ${basisLabel} (${cost.total_ai_turns ?? 0} AI turns)`;
+      const apiPart =
+        Number(cost.live_api_calls_per_convo ?? 0) > 0
+          ? ` • ${Number(cost.live_api_calls_per_convo).toFixed(2)} API calls/convo`
+          : "";
+      costSubEl.textContent = `Avg ${Number(cost.avg_turns_per_conversation ?? 0).toFixed(2)} turns • est. 0.35 cr/turn (${cost.total_ai_turns ?? 0} AI turns)${apiPart}`;
     }
   }
 }
@@ -457,12 +459,20 @@ function renderInspector(detail) {
     </div>
   `;
 
+  const counterOfferHtml = `
+    <div class="counter-offer-row">
+      <input id="counter-discount-input" type="number" min="0" max="50" step="0.5" placeholder="Counter %" />
+      <button id="btn-resolve-counter" class="btn btn-primary btn-sm" type="button">Send Counter-Offer</button>
+    </div>
+  `;
+
   const escalationBanner = detail.escalated
     ? `
       <div class="escalation-box">
         <h4>Human-in-the-Loop Escalation Active</h4>
         <div class="muted">${escapeHtml(summary.owner_brief || "Customer request requires owner review.")}</div>
         <input id="resolve-note-input" type="text" style="margin-top:8px;" value="Approved by owner" placeholder="Enter resolution note..." />
+        ${counterOfferHtml}
         ${paymentGateHtml}
         <div class="escalation-actions">
           <button id="btn-resolve-neg" class="btn btn-amber btn-sm" type="button">Approve (Negotiation)</button>
@@ -619,6 +629,9 @@ function renderInspector(detail) {
     </div>
   `;
 
+  document.getElementById("btn-resolve-counter")?.addEventListener("click", () =>
+    resolveLeadEscalation(detail.phone, "NEGOTIATION", { counterOffer: true })
+  );
   document.getElementById("btn-resolve-neg")?.addEventListener("click", () =>
     resolveLeadEscalation(detail.phone, "NEGOTIATION")
   );
@@ -772,7 +785,7 @@ async function triggerVoiceOutcome(phone, outcome) {
   }
 }
 
-async function resolveLeadEscalation(phone, nextStage) {
+async function resolveLeadEscalation(phone, nextStage, options = {}) {
   if (state.resolvingEscalation) return;
   const noteInput = document.getElementById("resolve-note-input");
   const note = (noteInput?.value || "").trim() || `Approved to ${nextStage}`;
@@ -780,8 +793,23 @@ async function resolveLeadEscalation(phone, nextStage) {
   const paymentRefInput = document.getElementById("payment-ref-input");
   const paymentRef = (paymentRefInput?.value || "").trim() || null;
 
-  const bodyPayload = { resolution_note: note, next_stage: nextStage };
-  if (nextStage === "WON") {
+  const bodyPayload = {
+    resolution_note: note,
+    next_stage: nextStage,
+    target_stage: nextStage,
+  };
+  if (options.counterOffer) {
+    const counterInput = document.getElementById("counter-discount-input");
+    const rawPct = (counterInput?.value || "").trim();
+    const pct = Number(rawPct);
+    if (rawPct === "" || Number.isNaN(pct) || pct < 0 || pct > 50) {
+      showToast("Enter a valid Counter % between 0 and 50.", "error");
+      counterInput?.focus();
+      return;
+    }
+    bodyPayload.counter_discount_pct = pct;
+    bodyPayload.target_stage = "NEGOTIATION";
+  } else if (nextStage === "WON") {
     if (!verifyCheckbox?.checked) {
       showToast("Confirm 'Payment received & verified' before marking lead WON.", "error");
       verifyCheckbox?.focus();
@@ -792,6 +820,7 @@ async function resolveLeadEscalation(phone, nextStage) {
   }
 
   const actionButtons = [
+    document.getElementById("btn-resolve-counter"),
     document.getElementById("btn-resolve-neg"),
     document.getElementById("btn-resolve-won"),
     document.getElementById("btn-resolve-lost"),
@@ -808,6 +837,8 @@ async function resolveLeadEscalation(phone, nextStage) {
     });
     if (res.duplicate_ignored) {
       showToast(`Already resolved -> ${res.stage}`, "ok");
+    } else if (options.counterOffer) {
+      showToast(`Counter-offer (${bodyPayload.counter_discount_pct}%) sent -> ${res.stage}`, "ok");
     } else if (nextStage === "WON") {
       showToast(`Payment verified & lead marked WON${paymentRef ? ` (${paymentRef})` : ""}.`, "ok");
     } else {

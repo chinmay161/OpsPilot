@@ -1492,8 +1492,11 @@ def build_opspilot_graph(
             ),
             "mr": "Strictly reply ONLY in Marathi using Devanagari script (मराठी). Do NOT switch to English or Roman Marathi.",
             "mr_latn": (
-                "Strictly reply ONLY in Roman Marathi using Latin script (English alphabet). "
-                "Do NOT use Devanagari characters anywhere in your reply."
+                "Strictly reply ONLY in natural conversational Roman Marathi using Latin script (English alphabet). "
+                "Do NOT use Devanagari characters anywhere in your reply. "
+                "Use natural everyday Marathi phrasing, for example: "
+                "'Haa, stock madhe available aahe', 'Bulk discount:', 'Tumhala quote hava aahe ka? Krupaya sanga.'. "
+                "Do NOT invent awkward Hindi-Marathi hybrid words (never mix Hindi words like hai/chahiye/mujhe/aapka into Marathi)."
             ),
         }[language]
 

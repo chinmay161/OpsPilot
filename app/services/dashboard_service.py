@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import logging
 import statistics
 from typing import Any, Optional
+from uuid import uuid4
 
 import httpx
 from sqlalchemy import delete, select
@@ -51,7 +52,7 @@ from app.models.schemas import (
     KippsContact,
     LeadStage,
 )
-from app.services.catalog_service import get_catalog_status
+from app.services.catalog_service import get_active_business_config, get_catalog_status
 from app.services.followup_service import FollowUpService, _as_utc, _serialize_followup
 from app.services.llm_client import LLMClient
 
@@ -60,6 +61,10 @@ logger = logging.getLogger(__name__)
 
 class PaymentVerificationRequiredError(ValueError):
     """Raised when attempting to transition a lead to WON without owner payment verification."""
+
+
+class InvalidCounterOfferError(ValueError):
+    """Raised when owner counter_discount_pct is outside the valid 0..50 range."""
 
 _QUALIFIED_AND_BEYOND = frozenset(
     {
@@ -250,6 +255,8 @@ def _compute_operations_metrics(
     )
 
     # 4. Cost / turns per conversation (strictly derived from persisted records)
+    # Note: KippsUsageLog counts REST/webhook API events, NOT actual Kipps billing credits.
+    # Use the observed 0.35 cr/AI-turn baseline for credits and report API calls separately.
     convo_count = len(conv_by_phone)
     avg_turns = round(total_ai_turns / convo_count, 2) if convo_count > 0 else 0.0
     total_live_kipps_calls = sum(
@@ -258,13 +265,11 @@ def _compute_operations_metrics(
     if convo_count == 0:
         est_credits_per_convo = 0.0
         est_inr_per_convo = 0.0
+        live_api_calls_per_convo = 0.0
     else:
-        est_credits_per_convo = (
-            round(total_live_kipps_calls / convo_count, 2)
-            if total_live_kipps_calls > 0
-            else round(avg_turns * _BASELINE_CREDITS_PER_TURN, 2)
-        )
+        est_credits_per_convo = round(avg_turns * _BASELINE_CREDITS_PER_TURN, 2)
         est_inr_per_convo = round(avg_turns * _ESTIMATED_INR_PER_LLM_TURN, 2)
+        live_api_calls_per_convo = round(total_live_kipps_calls / convo_count, 2)
 
     return {
         "median_time_to_quote_seconds": median_ttq,
@@ -285,9 +290,9 @@ def _compute_operations_metrics(
             "total_ai_turns": total_ai_turns,
             "avg_turns_per_conversation": avg_turns,
             "estimated_kipps_credits_per_convo": est_credits_per_convo,
-            "credits_basis": (
-                "actual_logged" if total_live_kipps_calls > 0 else "estimated_0.35_per_turn"
-            ),
+            "credits_basis": "estimated_0.35_per_turn",
+            "live_api_calls": total_live_kipps_calls,
+            "live_api_calls_per_convo": live_api_calls_per_convo,
             "estimated_inr_per_convo": est_inr_per_convo,
             "estimated": True,
         },
@@ -586,6 +591,96 @@ def _format_inr_amount(value: Any) -> str:
     return f"{sign}{whole_fmt}.{frac_str}"
 
 
+def _q2(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _create_counter_offer_quotation(
+    db: Session,
+    norm_phone: str,
+    counter_discount_pct: float,
+    settings: Settings,
+) -> Optional[Quotation]:
+    """Build a revised ISSUED quotation from the latest quote using active catalog pricing."""
+    latest_quote = db.scalar(
+        select(Quotation)
+        .where(Quotation.phone == norm_phone)
+        .order_by(Quotation.created_at.desc())
+    )
+    if latest_quote is None:
+        return None
+
+    active_cfg = get_active_business_config(settings=settings)
+    catalogue_by_sku = {item.sku.lower(): item for item in active_cfg.catalogue}
+
+    raw_items = _safe_json_loads(latest_quote.items_json, [])
+    if not isinstance(raw_items, list) or not raw_items:
+        raw_items = []
+
+    subtotal = Decimal("0.00")
+    revised_items: list[dict[str, Any]] = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        sku = str(entry.get("sku") or "").strip()
+        qty = max(1, int(entry.get("quantity") or 1))
+        cat_item = catalogue_by_sku.get(sku.lower())
+        if cat_item is not None:
+            unit_price = _q2(Decimal(str(cat_item.unit_price_inr)))
+            name = cat_item.name
+            in_stock = qty <= cat_item.stock_qty
+            available_stock = cat_item.stock_qty
+            backorder_qty = max(0, qty - cat_item.stock_qty)
+            dispatch_days = 2 if in_stock else cat_item.lead_time_days
+        else:
+            unit_price = _q2(Decimal(str(entry.get("unit_price_inr") or 0)))
+            name = str(entry.get("name") or sku or "Item")
+            in_stock = bool(entry.get("in_stock", True))
+            available_stock = int(entry.get("available_stock", qty))
+            backorder_qty = int(entry.get("backorder_qty", 0))
+            dispatch_days = int(entry.get("estimated_dispatch_days", 5))
+        subtotal += _q2(unit_price * Decimal(qty))
+        revised_items.append(
+            {
+                "sku": sku,
+                "name": name,
+                "quantity": qty,
+                "unit_price_inr": str(unit_price),
+                "in_stock": in_stock,
+                "available_stock": available_stock,
+                "backorder_qty": backorder_qty,
+                "estimated_dispatch_days": dispatch_days,
+            }
+        )
+
+    if not revised_items:
+        subtotal = _q2(Decimal(str(latest_quote.subtotal_inr)))
+
+    disc_dec = _q2(Decimal(str(counter_discount_pct)))
+    discount_inr = _q2(subtotal * disc_dec / Decimal("100"))
+    taxable_inr = _q2(subtotal - discount_inr)
+    gst_inr = _q2(taxable_inr * Decimal("0.18"))
+    total_inr = _q2(taxable_inr + gst_inr)
+
+    if latest_quote.status == "PENDING_APPROVAL":
+        latest_quote.status = "SUPERSEDED"
+
+    new_quote_id = f"QT-{uuid4().hex[:8].upper()}"
+    revised_quote = Quotation(
+        quote_id=new_quote_id,
+        phone=norm_phone,
+        items_json=json.dumps(revised_items, ensure_ascii=False),
+        subtotal_inr=subtotal,
+        discount_pct=disc_dec,
+        gst_inr=gst_inr,
+        total_inr=total_inr,
+        status="ISSUED",
+    )
+    db.add(revised_quote)
+    db.flush()
+    return revised_quote
+
+
 def resolve_escalation(
     db: Session,
     kipps_client: KippsClient,
@@ -595,10 +690,23 @@ def resolve_escalation(
     settings: Optional[Settings] = None,
     payment_verified: Optional[bool] = None,
     payment_reference: Optional[str] = None,
+    counter_discount_pct: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Resolve an escalated conversation, enforce payment-verified WON, promote quotes, notify customer, and stay idempotent."""
+    """Resolve an escalated conversation, support counter-offers & payment-verified WON, promote quotes, notify customer, and stay idempotent."""
     cfg = settings or get_settings()
     norm_phone = normalize_phone(phone)
+
+    is_counter_offer = counter_discount_pct is not None
+    if is_counter_offer:
+        if (
+            isinstance(counter_discount_pct, bool)
+            or float(counter_discount_pct) < 0.0
+            or float(counter_discount_pct) > 50.0
+        ):
+            raise InvalidCounterOfferError(
+                "counter_discount_pct must be between 0 and 50."
+            )
+        next_stage = LeadStage.NEGOTIATION
 
     if next_stage == LeadStage.WON and payment_verified is False:
         raise PaymentVerificationRequiredError(
@@ -615,59 +723,78 @@ def resolve_escalation(
     if conv is None and mirror is None:
         raise LookupError(f"Conversation or contact not found for {norm_phone}")
 
-    note = (resolution_note or "").strip() or "Reviewed by owner"
+    note = (resolution_note or "").strip() or (
+        f"Counter-offer {float(counter_discount_pct):g}% discount"
+        if is_counter_offer and counter_discount_pct is not None
+        else "Reviewed by owner"
+    )
     clean_ref = (payment_reference or "").strip() or None
     ref_suffix = f" [Ref: {clean_ref}]" if clean_ref else ""
-    if next_stage == LeadStage.WON:
-        audit_text = f"[Owner Payment Verified -> WON]{ref_suffix} {note}"
-    else:
-        audit_text = f"[Owner Resolution -> {next_stage.value}] {note}"
 
-    # Idempotency guard: if already non-escalated at the same stage with identical latest audit log, no-op.
-    if conv is not None and not conv.escalated and conv.stage == next_stage.value:
-        existing_msgs = _safe_json_loads(conv.messages_json, [])
-        if isinstance(existing_msgs, list):
-            latest_audit = next(
-                (
-                    m
-                    for m in reversed(existing_msgs)
-                    if isinstance(m, dict)
-                    and m.get("role") == "system"
-                    and m.get("author") == "owner"
-                ),
-                None,
-            )
-            if latest_audit is not None and latest_audit.get("text") == audit_text:
-                existing_contact = (
-                    KippsContact.model_validate_json(mirror.data_json)
-                    if mirror is not None
-                    else None
-                )
-                return {
-                    "phone": norm_phone,
-                    "stage": next_stage.value,
-                    "escalated": False,
-                    "resolution_note": note,
-                    "cancelled_followups": 0,
-                    "customer_notified": False,
-                    "duplicate_ignored": True,
-                    "approved_quote_id": None,
-                    "payment_verified": next_stage == LeadStage.WON,
-                    "payment_reference": clean_ref,
-                    "notification_status": "SKIPPED_DUPLICATE",
-                    "sync_warning": None,
-                    "contact": (
-                        existing_contact.model_dump(mode="json")
-                        if existing_contact
-                        else None
+    # Pre-check idempotency for non-counter-offer resolutions
+    if not is_counter_offer:
+        if next_stage == LeadStage.WON:
+            audit_text = f"[Owner Payment Verified -> WON]{ref_suffix} {note}"
+        else:
+            audit_text = f"[Owner Resolution -> {next_stage.value}] {note}"
+
+        if conv is not None and not conv.escalated and conv.stage == next_stage.value:
+            existing_msgs = _safe_json_loads(conv.messages_json, [])
+            if isinstance(existing_msgs, list):
+                latest_audit = next(
+                    (
+                        m
+                        for m in reversed(existing_msgs)
+                        if isinstance(m, dict)
+                        and m.get("role") == "system"
+                        and m.get("author") == "owner"
                     ),
-                }
+                    None,
+                )
+                if latest_audit is not None and latest_audit.get("text") == audit_text:
+                    existing_contact = (
+                        KippsContact.model_validate_json(mirror.data_json)
+                        if mirror is not None
+                        else None
+                    )
+                    return {
+                        "phone": norm_phone,
+                        "stage": next_stage.value,
+                        "escalated": False,
+                        "resolution_note": note,
+                        "cancelled_followups": 0,
+                        "customer_notified": False,
+                        "duplicate_ignored": True,
+                        "approved_quote_id": None,
+                        "counter_discount_pct": None,
+                        "payment_verified": next_stage == LeadStage.WON,
+                        "payment_reference": clean_ref,
+                        "notification_status": "SKIPPED_DUPLICATE",
+                        "sync_warning": None,
+                        "contact": (
+                            existing_contact.model_dump(mode="json")
+                            if existing_contact
+                            else None
+                        ),
+                    }
+    else:
+        audit_text = ""
 
     now_iso = utcnow().isoformat()
 
-    # Promote latest quotation: PENDING_APPROVAL -> ISSUED (Negotiation), or PENDING_APPROVAL/ISSUED -> PAID (WON)
+    # Promote / revise quotation
     approved_quote: Optional[Quotation] = None
-    if next_stage == LeadStage.WON:
+    if is_counter_offer and counter_discount_pct is not None:
+        approved_quote = _create_counter_offer_quotation(
+            db, norm_phone, float(counter_discount_pct), cfg
+        )
+        disc_disp = f"{float(counter_discount_pct):g}"
+        tot_disp = _format_inr_amount(approved_quote.total_inr) if approved_quote else "N/A"
+        audit_text = (
+            f"[Owner Counter-Offer -> NEGOTIATION] Offered {disc_disp}% discount "
+            f"(Total INR {tot_disp}) — {note}"
+        )
+    elif next_stage == LeadStage.WON:
         latest_quote = db.scalar(
             select(Quotation)
             .where(
@@ -692,16 +819,27 @@ def resolve_escalation(
             pending_quote.status = "ISSUED"
             approved_quote = pending_quote
 
-    if next_stage == LeadStage.WON:
+    if is_counter_offer and counter_discount_pct is not None:
+        disc_disp = f"{float(counter_discount_pct):g}"
+        tot_disp = _format_inr_amount(approved_quote.total_inr) if approved_quote else "N/A"
+        qid_disp = approved_quote.quote_id if approved_quote else "N/A"
+        resolved_nba = (
+            f"Follow up on counter-offer {qid_disp} ({disc_disp}% discount, Total INR {tot_disp})."
+        )
+        resolved_brief = (
+            f"Owner counter-offer ({disc_disp}% discount, quote {qid_disp}, Total INR {tot_disp}): {note}"
+        )
+    elif next_stage == LeadStage.WON:
         resolved_nba = (
             f"Payment verified{ref_suffix}; share dispatch confirmation with customer."
         )
+        resolved_brief = f"Owner resolution ({next_stage.value}){ref_suffix}: {note}"
     elif next_stage == LeadStage.LOST:
         resolved_nba = "Re-engage in 30 days or archive (marked LOST by owner)."
+        resolved_brief = f"Owner resolution ({next_stage.value}){ref_suffix}: {note}"
     else:
         resolved_nba = f"Stage updated to {next_stage.value} by owner."
-
-    resolved_brief = f"Owner resolution ({next_stage.value}){ref_suffix}: {note}"
+        resolved_brief = f"Owner resolution ({next_stage.value}){ref_suffix}: {note}"
 
     if conv is not None:
         conv.escalated = False
@@ -715,6 +853,7 @@ def resolve_escalation(
                 "role": "system",
                 "author": "owner",
                 "text": audit_text,
+                "counter_discount_pct": float(counter_discount_pct) if is_counter_offer and counter_discount_pct is not None else None,
                 "payment_verified": True if next_stage == LeadStage.WON else None,
                 "payment_reference": clean_ref if next_stage == LeadStage.WON else None,
                 "timestamp": now_iso,
@@ -725,12 +864,16 @@ def resolve_escalation(
         trace = _safe_json_loads(conv.trace_json, [])
         if not isinstance(trace, list):
             trace = []
-        detail_str = f"Resolved escalation to {next_stage.value}: {note}"
+        detail_str = (
+            f"Counter-offer {float(counter_discount_pct):g}% -> {next_stage.value}: {note}"
+            if is_counter_offer and counter_discount_pct is not None
+            else f"Resolved escalation to {next_stage.value}: {note}"
+        )
         if approved_quote is not None:
             detail_str += f" (quote {approved_quote.quote_id} -> {approved_quote.status})"
         trace.append(
             {
-                "node": "owner_resolution",
+                "node": "owner_counter_offer" if is_counter_offer else "owner_resolution",
                 "status": "ok",
                 "duration_ms": 0.0,
                 "detail": detail_str,
@@ -743,19 +886,23 @@ def resolve_escalation(
             summary_data["current_stage"] = next_stage.value
             existing_brief = str(summary_data.get("owner_brief") or "").strip()
             resolved_brief = (
-                f"{existing_brief} | Owner resolution ({next_stage.value}){ref_suffix}: {note}".strip(" |")
+                f"{existing_brief} | {resolved_brief}".strip(" |")
             )
             summary_data["owner_brief"] = resolved_brief
             summary_data["next_best_action"] = resolved_nba
             actions = list(summary_data.get("actions_taken") or [])
             if "owner_resolved" not in actions:
                 actions.append("owner_resolved")
+            if is_counter_offer and "counter_offer_sent" not in actions:
+                actions.append("counter_offer_sent")
             if next_stage == LeadStage.WON and "payment_verified" not in actions:
                 actions.append("payment_verified")
             if approved_quote is not None:
                 approved_tag = (
                     f"quote_paid:{approved_quote.quote_id}"
                     if approved_quote.status == "PAID"
+                    else f"quote_counter:{approved_quote.quote_id}"
+                    if is_counter_offer
                     else f"quote_approved:{approved_quote.quote_id}"
                 )
                 if approved_tag not in actions:
@@ -763,12 +910,16 @@ def resolve_escalation(
             summary_data["actions_taken"] = actions
         else:
             actions = ["owner_resolved"]
+            if is_counter_offer:
+                actions.append("counter_offer_sent")
             if next_stage == LeadStage.WON:
                 actions.append("payment_verified")
             if approved_quote is not None:
                 actions.append(
                     f"quote_paid:{approved_quote.quote_id}"
                     if approved_quote.status == "PAID"
+                    else f"quote_counter:{approved_quote.quote_id}"
+                    if is_counter_offer
                     else f"quote_approved:{approved_quote.quote_id}"
                 )
             summary_data = ConversationSummary(
@@ -780,6 +931,17 @@ def resolve_escalation(
             ).model_dump(mode="json")
         conv.summary_json = json.dumps(summary_data, ensure_ascii=False)
 
+    # Remove 'Needs Human Review' tag locally before syncing on resolution/counter-offer
+    if mirror is not None:
+        try:
+            existing_c = KippsContact.model_validate_json(mirror.data_json)
+            cleaned_tags = [t for t in existing_c.tags if t != "Needs Human Review"]
+            mirror.data_json = existing_c.model_copy(
+                update={"tags": cleaned_tags}
+            ).model_dump_json()
+        except Exception:
+            pass
+
     db.commit()
 
     sync_tags = ["Owner Reviewed"]
@@ -788,6 +950,10 @@ def resolve_escalation(
         "next_best_action": resolved_nba,
         "owner_brief": resolved_brief,
     }
+    if is_counter_offer and approved_quote is not None:
+        sync_custom_fields["last_quote_id"] = approved_quote.quote_id
+        sync_custom_fields["last_quote_total_inr"] = float(approved_quote.total_inr)
+        sync_custom_fields["counter_discount_pct"] = float(counter_discount_pct or 0.0)
     if next_stage == LeadStage.WON:
         sync_tags.append("Payment Verified")
         sync_custom_fields["payment_verified"] = True
@@ -897,6 +1063,15 @@ def resolve_escalation(
 
     if next_stage == LeadStage.WON:
         raw_status_summary = f"Payment verified ({next_stage.value}){ref_suffix}: {note}. Thank you for your order!"
+    elif is_counter_offer and approved_quote is not None and pdf_url:
+        raw_status_summary = (
+            f"Counter-offer: {disc_val}% discount approved (Total INR {total_fmt}). "
+            f"PDF: {pdf_url} — reply YES to accept"
+        )
+    elif is_counter_offer and approved_quote is not None:
+        raw_status_summary = (
+            f"Counter-offer: {disc_val}% discount approved (Total INR {total_fmt}) — reply YES to accept"
+        )
     elif approved_quote is not None and pdf_url and is_live_campaign:
         raw_status_summary = (
             f"Approved {disc_val}% discount (Total INR {total_fmt}). "
@@ -997,6 +1172,7 @@ def resolve_escalation(
         "duplicate_ignored": False,
         "approved_quote_id": approved_quote.quote_id if approved_quote is not None else None,
         "approved_quote_status": approved_quote.status if approved_quote is not None else None,
+        "counter_discount_pct": float(counter_discount_pct) if is_counter_offer and counter_discount_pct is not None else None,
         "payment_verified": next_stage == LeadStage.WON,
         "payment_reference": clean_ref,
         "pdf_url": pdf_url,

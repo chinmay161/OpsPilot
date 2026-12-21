@@ -1135,9 +1135,9 @@ class LLMClient:
                     if not in_stock:
                         msg += f" (स्टॉकमध्ये {avail} नग उपलब्ध, {backorder} नग बॅकऑर्डर; अंदाजे डिस्पॅच {dispatch_days} दिवस)"
                 elif language == "mr_latn":
-                    msg = f"{prod} ({qty} units) sathi tumche quotation {qid} tayar aahe: savalat {disc}%, 18% GST ₹{gst}, ekun rakkam ₹{total}."
+                    msg = f"{prod} ({qty} units) sathi tumche quotation {qid} tayar aahe. Bulk discount: {disc}%, 18% GST ₹{gst}, ekun rakkam ₹{total}."
                     if not in_stock:
-                        msg += f" (Stock madhe {avail} units uplabdh, {backorder} backorder; dispatch {dispatch_days} divas)"
+                        msg += f" (Haa, {avail} units stock madhe available aahet, {backorder} backorder; dispatch {dispatch_days} divas)"
                 else:
                     msg = f"Quotation {qid} for {qty}x {prod}: {disc}% discount, 18% GST ₹{gst}, total ₹{total}."
                     if not in_stock:

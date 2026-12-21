@@ -481,7 +481,7 @@ def test_real_operations_metrics_empty_odd_even_recovery_and_cost(db_session) ->
         quote_total=Decimal("50000.00"),
         ai_turns=2,
     )
-    # Add 4 actual live Kipps log rows -> switches credits_basis to actual_logged (4 / 4 = 1.0)
+    # Add 4 live Kipps REST sync log rows -> API calls tracked separately; credits stay on 0.35 cr/turn baseline
     for _ in range(4):
         db_session.add(KippsUsageLog(mode="live", action="contact_sync_rest", phone="+919800000004"))
     db_session.commit()
@@ -491,5 +491,8 @@ def test_real_operations_metrics_empty_odd_even_recovery_and_cost(db_session) ->
     assert m_even["median_time_to_quote_seconds"] == pytest.approx(60.0)
     assert m_even["quotes_sent"]["total"] == 4
     assert m_even["quotes_sent"]["issued"] == 2
-    assert m_even["cost_per_conversation"]["credits_basis"] == "actual_logged"
-    assert m_even["cost_per_conversation"]["estimated_kipps_credits_per_convo"] == pytest.approx(1.0)
+    assert m_even["cost_per_conversation"]["credits_basis"] == "estimated_0.35_per_turn"
+    # 8 AI turns / 4 convos = 2.0 avg turns -> 2.0 * 0.35 = 0.70 cr/convo
+    assert m_even["cost_per_conversation"]["estimated_kipps_credits_per_convo"] == pytest.approx(0.70)
+    assert m_even["cost_per_conversation"]["live_api_calls"] == 4
+    assert m_even["cost_per_conversation"]["live_api_calls_per_convo"] == pytest.approx(1.0)

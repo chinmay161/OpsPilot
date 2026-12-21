@@ -758,6 +758,18 @@ textarea:focus {
   margin-top: 8px;
 }
 
+.counter-offer-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.counter-offer-row input[type="number"] {
+  width: 112px;
+  flex: 0 0 112px;
+}
+
 .payment-gate {
   display: flex;
   flex-direction: column;

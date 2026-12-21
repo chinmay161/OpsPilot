@@ -36,6 +36,7 @@ from app.models.schemas import InboundMessageEvent, KippsContact, LeadStage
 from app.services.business_actions import BusinessActionsService
 from app.services.catalog_service import load_catalogue
 from app.services.dashboard_service import (
+    InvalidCounterOfferError,
     PaymentVerificationRequiredError,
     _serialize_appointment,
     _serialize_quotation,
@@ -240,6 +241,14 @@ _OWNER_CMD_RE = re.compile(
     r"^\s*(APPROVE|WON|MARK_WON|VERIFY_PAYMENT|LOST)\s+(\S+)(?:\s+(.*))?$",
     re.IGNORECASE | re.DOTALL,
 )
+_OWNER_COUNTER_PCT_RE = re.compile(
+    r"^\s*COUNTER\s+(-?\d+(?:\.\d+)?)\s*%?(?:\s+(.*))?$",
+    re.IGNORECASE | re.DOTALL,
+)
+_OWNER_COUNTER_PHONE_PCT_RE = re.compile(
+    r"^\s*COUNTER\s+(\S+)\s+(-?\d+(?:\.\d+)?)\s*%?(?:\s+(.*))?$",
+    re.IGNORECASE | re.DOTALL,
+)
 
 _OWNER_CMD_STAGE: dict[str, LeadStage] = {
     "APPROVE": LeadStage.NEGOTIATION,
@@ -257,7 +266,7 @@ def _try_handle_owner_command(
     kipps_client: KippsClient,
     settings: Settings,
 ) -> Optional[dict[str, Any]]:
-    """Intercept APPROVE/WON/LOST commands sent from configured OWNER_PHONE."""
+    """Intercept APPROVE/WON/LOST/COUNTER commands sent from configured OWNER_PHONE."""
     owner_raw = (settings.OWNER_PHONE or "").strip()
     if not owner_raw:
         return None
@@ -269,14 +278,49 @@ def _try_handle_owner_command(
     if sender_norm != owner_norm:
         return None
 
-    match = _OWNER_CMD_RE.match(event.text or "")
-    if not match:
-        return None
+    counter_discount_pct: Optional[float] = None
+    counter_match = _OWNER_COUNTER_PCT_RE.match(event.text or "")
+    counter_phone_match = _OWNER_COUNTER_PHONE_PCT_RE.match(event.text or "")
 
-    cmd = match.group(1).upper()
-    target_raw = match.group(2).strip()
-    note = (match.group(3) or "").strip() or f"Owner WhatsApp command: {cmd}"
-    target_stage = _OWNER_CMD_STAGE[cmd]
+    if counter_match:
+        cmd = "COUNTER"
+        counter_discount_pct = float(counter_match.group(1))
+        note = (counter_match.group(2) or "").strip() or (
+            f"Owner WhatsApp counter-offer: {counter_discount_pct:g}%"
+        )
+        target_stage = LeadStage.NEGOTIATION
+        latest_esc = db.scalar(
+            select(Conversation)
+            .where(Conversation.escalated.is_(True))
+            .order_by(Conversation.updated_at.desc())
+        ) or db.scalar(
+            select(Conversation).order_by(Conversation.updated_at.desc())
+        )
+        if latest_esc is None:
+            return {
+                "owner_command": True,
+                "command": cmd,
+                "duplicate_ignored": False,
+                "reply_text": "No active conversation found for COUNTER command.",
+                "error": "no_active_conversation",
+            }
+        target_raw = latest_esc.phone
+    elif counter_phone_match:
+        cmd = "COUNTER"
+        target_raw = counter_phone_match.group(1).strip()
+        counter_discount_pct = float(counter_phone_match.group(2))
+        note = (counter_phone_match.group(3) or "").strip() or (
+            f"Owner WhatsApp counter-offer: {counter_discount_pct:g}%"
+        )
+        target_stage = LeadStage.NEGOTIATION
+    else:
+        match = _OWNER_CMD_RE.match(event.text or "")
+        if not match:
+            return None
+        cmd = match.group(1).upper()
+        target_raw = match.group(2).strip()
+        note = (match.group(3) or "").strip() or f"Owner WhatsApp command: {cmd}"
+        target_stage = _OWNER_CMD_STAGE[cmd]
 
     if db.get(ProcessedMessage, event.message_id) is not None:
         return {
@@ -288,11 +332,11 @@ def _try_handle_owner_command(
 
     try:
         is_won_cmd = target_stage == LeadStage.WON
-        payment_ref = (
-            (match.group(3) or "").strip() or None
-            if cmd in ("VERIFY_PAYMENT", "MARK_WON")
-            else None
-        )
+        payment_ref = None
+        if cmd in ("VERIFY_PAYMENT", "MARK_WON"):
+            m_std = _OWNER_CMD_RE.match(event.text or "")
+            if m_std:
+                payment_ref = (m_std.group(3) or "").strip() or None
         res = resolve_escalation(
             db=db,
             kipps_client=kipps_client,
@@ -302,6 +346,7 @@ def _try_handle_owner_command(
             settings=settings,
             payment_verified=True if is_won_cmd else None,
             payment_reference=payment_ref,
+            counter_discount_pct=counter_discount_pct,
         )
     except (ValueError, LookupError) as exc:
         err_reply = f"Owner command failed for {target_raw}: {exc}"
@@ -683,6 +728,9 @@ def get_conversation_by_phone(
 class ResolveEscalationRequest(BaseModel):
     resolution_note: str = Field(default="Reviewed by owner")
     next_stage: LeadStage = LeadStage.NEGOTIATION
+    target_stage: Optional[str] = None
+    action: Optional[str] = None
+    counter_discount_pct: Optional[float] = None
     payment_verified: Optional[bool] = None
     payment_reference: Optional[str] = None
 
@@ -715,9 +763,22 @@ def resolve_conversation_escalation(
     payload: ResolveEscalationRequest,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Resolve an escalated lead and advance CRM stage."""
+    """Resolve an escalated lead, issue an owner counter-offer, or advance CRM stage."""
     settings = get_settings()
     kipps_client = get_kipps_client(db, settings=settings)
+
+    effective_stage = payload.next_stage
+    raw_target = (payload.target_stage or payload.action or "").strip().upper()
+    if raw_target == "COUNTER_OFFER":
+        effective_stage = LeadStage.NEGOTIATION
+    elif raw_target:
+        try:
+            effective_stage = LeadStage(raw_target)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid target_stage/action: {raw_target}"
+            ) from exc
+
     try:
         return _to_json_safe(
             resolve_escalation(
@@ -725,13 +786,14 @@ def resolve_conversation_escalation(
                 kipps_client=kipps_client,
                 phone=phone,
                 resolution_note=payload.resolution_note,
-                next_stage=payload.next_stage,
+                next_stage=effective_stage,
                 settings=settings,
                 payment_verified=payload.payment_verified,
                 payment_reference=payload.payment_reference,
+                counter_discount_pct=payload.counter_discount_pct,
             )
         )
-    except PaymentVerificationRequiredError as exc:
+    except (PaymentVerificationRequiredError, InvalidCounterOfferError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
