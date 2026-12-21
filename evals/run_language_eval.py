@@ -128,7 +128,15 @@ def run_language_eval(
         else:
             lines.append(f"| `{bucket}` | {b_correct} | {b_total} | {b_pct:.1f}% |")
 
-    lines.append(f"| **OVERALL** | **{correct}** | **{total}** | **{overall_pct:.1f}%** |" + (" **-** |" if live_llm else ""))
+    if live_llm:
+        total_script_ok = sum(stats["script_ok"] for stats in per_bucket.values())
+        script_overall_pct = (total_script_ok / total * 100.0) if total else 0.0
+        lines.append(
+            f"| **OVERALL** | **{correct}** | **{total}** | **{overall_pct:.1f}%** | "
+            f"**{total_script_ok}/{total} ({script_overall_pct:.1f}%)** |"
+        )
+    else:
+        lines.append(f"| **OVERALL** | **{correct}** | **{total}** | **{overall_pct:.1f}%** |")
 
     mismatches = [r for r in results if not r["passed"]]
     if mismatches:
