@@ -30,6 +30,58 @@ from typing import (
 import litellm
 
 
+_PERCENT_MATCH_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(?:%|percent\b|pct\b|प्रतिशत|टक्के)",
+    re.IGNORECASE,
+)
+_EXPLICIT_DISCOUNT_KV_RE = re.compile(
+    r"discount(?:_pct)?\s*[:=]\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_NON_DISCOUNT_PCT_CUE_RE = re.compile(
+    r"(?:\b(?:advance|adv|deposit|upfront|gst|cgst|sgst|igst|tax|vat|balance|down\s*payment|booking|token|partial|payment|paid|installment|emi|interest|commission)\b|अग्रिम|एडवांस|जीएसटी|टैक्स|आगाऊ)",
+    re.IGNORECASE,
+)
+_DISCOUNT_WORD_CUE_RE = re.compile(
+    r"(?:\b(?:discounts?|off|less|concession|bargain|rebate|waive|waiver|cheaper|lower\s+price|best\s+price|reduce\s+price|negotiate|special\s+rate|better\s+rate|chhut|savalat|savlat|kam|kami)\b|डिस्काउंट|छूट|कम|सवलत|कमी|भाव कमी)",
+    re.IGNORECASE,
+)
+
+
+def extract_discount_pct_from_text(text: str) -> Optional[float]:
+    """Extract a discount percentage only when tied to a discount cue, excluding advance/deposit/GST/payment %."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    kv_match = _EXPLICIT_DISCOUNT_KV_RE.search(raw)
+    if kv_match:
+        return float(kv_match.group(1))
+
+    for match in _PERCENT_MATCH_RE.finditer(raw):
+        start, end = match.span()
+        before = raw[max(0, start - 24) : start]
+        raw_after = raw[end : min(len(raw), end + 28)]
+        # Stop trailing window at clause break, conjunction, or next percentage
+        after = re.split(
+            r"[,;.]|\b(?:with|and|on|for|plus|after|before)\b|\d+\s*%",
+            raw_after,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
+        # Exclude percentages attached to advance, deposit, upfront, GST, tax, balance, etc.
+        if _NON_DISCOUNT_PCT_CUE_RE.search(after):
+            continue
+        if _NON_DISCOUNT_PCT_CUE_RE.search(before[-18:]) and not _DISCOUNT_WORD_CUE_RE.search(after[:16]):
+            continue
+        # Require a genuine discount cue near the percentage (prevents bare "50%?" from becoming a discount)
+        if _DISCOUNT_WORD_CUE_RE.search(before) or _DISCOUNT_WORD_CUE_RE.search(after):
+            return float(match.group(1))
+        # Also allow message-level discount cue if this % has no non-discount cue anywhere adjacent
+        if _DISCOUNT_WORD_CUE_RE.search(raw) and not _NON_DISCOUNT_PCT_CUE_RE.search(before + " " + after):
+            return float(match.group(1))
+    return None
+
+
 def _cleanup_litellm_clients() -> None:
     """Close LiteLLM module-level HTTP/AsyncHTTP clients before Python shutdown."""
     client = getattr(litellm, "module_level_client", None)
@@ -770,12 +822,9 @@ class LLMClient:
                 raw_slot = f"{raw_slot} IST"
             entities["preferred_slot"] = raw_slot
 
-        disc_match = re.search(
-            r"(?:(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत|टक्के)|discount(?:_pct)?\s*[:=]\s*(\d+(?:\.\d+)?))",
-            lower,
-        )
-        if disc_match:
-            entities["discount_pct"] = float(disc_match.group(1) or disc_match.group(2))
+        disc_val = extract_discount_pct_from_text(msg)
+        if disc_val is not None:
+            entities["discount_pct"] = disc_val
 
         # Parse budget in INR (handles Indian commas like 2,00,000, lakhs, or k)
         budget_patterns = (
@@ -838,17 +887,16 @@ class LLMClient:
         if any(
             phrase in lower
             for phrase in (
-                "confirm order",
-                "confirm the order",
-                "confirm my order",
-                "order confirmed",
-                "place the order",
                 "payment done",
                 "i have paid",
+                "i paid",
                 "already paid",
                 "paid via upi",
                 "paid ₹",
                 "paid rs",
+                "utr",
+                "transferred",
+                "bhej diya",
             )
         ):
             entities["order_confirmed"] = True
@@ -873,6 +921,8 @@ class LLMClient:
             "price", "cost", "quote", "quotation", "catalogue", "catalog",
             "human", "manager", "owner", "agent", "representative", "escalate",
             "urgent", "complaint", "damaged", "support",
+            "yes", "haan", "ha", "confirm", "accept", "proceed", "ok", "okay", "ho",
+            "advance", "deposit", "gst",
             "chhut", "savalat", "savlat", "bhav", "kimmat", "kursi", "khurchi",
             "chahiye", "pahije", "batao", "sanga", "bhejo", "pathva",
             # Hindi & Marathi cues
@@ -1111,7 +1161,55 @@ class LLMClient:
         parts: list[str] = []
 
         def _append_action_text(data: dict[str, Any]) -> None:
-            if data.get("quote_id"):
+            if data.get("action") == "payment_link_pending_approval":
+                qid = data.get("quote_id") or ""
+                if language == "hi":
+                    parts.append(
+                        f"आपका डिस्काउंट अनुरोध ({qid}) अभी ओनर की मंजूरी के लिए लंबित है। मंजूरी मिलने पर हम तुरंत पेमेंट लिंक साझा करेंगे।"
+                    )
+                elif language == "hi_latn":
+                    parts.append(
+                        f"Aapka discount request ({qid}) abhi owner approval ke liye pending hai. Approval milte hi hum payment link share karenge."
+                    )
+                elif language == "mr":
+                    parts.append(
+                        f"तुमची सवलत विनंती ({qid}) अजून ओनरच्या मंजुरीसाठी प्रलंबित आहे. मंजुरी मिळाल्यावर आम्ही पेमेंट लिंक शेअर करू."
+                    )
+                elif language == "mr_latn":
+                    parts.append(
+                        f"Tumchi discount request ({qid}) ajun owner approval sathi pending aahe. Approval milalyavar aamhi payment link share karu."
+                    )
+                else:
+                    parts.append(
+                        f"Your discount request ({qid}) is still awaiting owner approval. We will share the payment link as soon as it is approved."
+                    )
+
+            elif data.get("action") == "quote_accepted":
+                qid = data.get("quote_id") or data.get("reference_id") or ""
+                url = data.get("payment_url") or ""
+                amt = data.get("amount_inr")
+                if language == "hi":
+                    parts.append(
+                        f"धन्यवाद! आपका कोटेशन {qid} स्वीकार (ACCEPTED) कर लिया गया है। कृपया ₹{amt} का भुगतान इस लिंक से करें: {url}। भुगतान के बाद कृपया UTR नंबर साझा करें।"
+                    )
+                elif language == "hi_latn":
+                    parts.append(
+                        f"Dhanyavaad! Aapka quotation {qid} ACCEPTED mark ho gaya hai. Kripya ₹{amt} ka payment is link se karein: {url}. Payment ke baad UTR share karein."
+                    )
+                elif language == "mr":
+                    parts.append(
+                        f"धन्यवाद! तुमचे कोटेशन {qid} स्वीकारले (ACCEPTED) गेले आहे. कृपया ₹{amt} चे पेमेंट या लिंकवरून करा: {url}. पेमेंट झाल्यावर UTR नंबर शेअर करा."
+                    )
+                elif language == "mr_latn":
+                    parts.append(
+                        f"Dhanyavaad! Tumche quotation {qid} ACCEPTED jhale aahe. Krupaya ₹{amt} che payment ya link varun kara: {url}. Payment nantar UTR share kara."
+                    )
+                else:
+                    parts.append(
+                        f"Thank you! Quotation {qid} is marked ACCEPTED. Please complete payment of ₹{amt} using this link: {url} and share the UTR once paid."
+                    )
+
+            elif data.get("quote_id"):
                 qid = data["quote_id"]
                 prod = data.get("product_name", data.get("sku", "Product"))
                 qty = data.get("quantity", 1)

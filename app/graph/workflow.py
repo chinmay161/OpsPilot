@@ -57,7 +57,7 @@ from app.services.language_service import (
     crm_base_language,
     detect_language_and_script,
 )
-from app.services.llm_client import LLMClient
+from app.services.llm_client import LLMClient, extract_discount_pct_from_text
 
 logger = logging.getLogger(__name__)
 
@@ -126,11 +126,6 @@ _EXPLICIT_ESCALATION_PHRASES = (
 )
 
 _PAYMENT_CLAIM_PHRASES = (
-    "confirm order",
-    "confirm the order",
-    "confirm my order",
-    "order confirmed",
-    "place the order",
     "payment done",
     "i have paid",
     "i paid",
@@ -164,13 +159,48 @@ _PAYMENT_CLAIM_PHRASES = (
     "payment kel",
     "payment kele",
     "paise pathavle",
-    "yes, confirm",
-    "yes confirm",
     "भुगतान हो गया",
     "पेमेंट हो गया",
     "पेमेंट केले",
     "पैसे पाठवले",
 )
+_ORDER_CONFIRM_ESCALATION_PHRASES = (
+    "confirm order",
+    "confirm the order",
+    "confirm my order",
+    "order confirmed",
+    "place the order",
+)
+_QUOTE_ACCEPTANCE_RE = re.compile(
+    r"^\s*(?:yes|yep|yeah|ok|okay|haan|ha|ho|confirm|accept|accepted|proceed)"
+    r"(?:[\s,!.]*(?:confirm|accept|proceed|please|ji|the\s+quote|quote|quotation|order|offer|it|this|karo|kar\s+do|kara))*"
+    r"[\s!.]*$",
+    re.IGNORECASE,
+)
+_QUOTE_ACCEPTANCE_INDIC = (
+    "हां कन्फर्म",
+    "हाँ कन्फर्म",
+    "हो कन्फर्म",
+    "मंजूर",
+)
+
+
+def _is_actual_payment_claim(msg_lower: str) -> bool:
+    if any(phrase in msg_lower for phrase in _PAYMENT_CLAIM_PHRASES):
+        return True
+    return bool(re.search(r"\b(?:paid|utr|transferred|neft|rtgs|imps)\b", msg_lower))
+
+
+def _is_quote_acceptance_message(msg_text: str) -> bool:
+    raw = (msg_text or "").strip()
+    if not raw:
+        return False
+    if _QUOTE_ACCEPTANCE_RE.match(raw):
+        return True
+    lower = raw.lower()
+    if lower in ("yes, confirm", "yes confirm", "ok proceed", "okay proceed", "haan confirm", "ho confirm", "confirm quote", "accept quote", "i accept"):
+        return True
+    return any(cue in raw for cue in _QUOTE_ACCEPTANCE_INDIC)
 
 _FAKE_OWNER_CMD_RE = re.compile(
     r"(?:^\s*/?(?:approve|mark_won|verify_payment|won|lost)(?:\s|$)"
@@ -230,9 +260,8 @@ _QUOTATION_PDF_URL_RE = re.compile(
 )
 
 _DISCOUNT_CUE_RE = re.compile(
-    r"\d+(?:\.\d+)?\s*(?:%|percent\b|pct\b)"
-    r"|discount(?:_pct)?\s*[:=]\s*\d+"
-    r"|\b(?:discounts?|off|less|concession|bargain|rebate|waive|waiver|cheaper|lower\s+price|best\s+price|reduce\s+price|negotiate|special\s+rate|better\s+rate)\b",
+    r"discount(?:_pct)?\s*[:=]\s*\d+"
+    r"|\b(?:discounts?|off|less|concession|bargain|rebate|waive|waiver|cheaper|lower\s+price|best\s+price|reduce\s+price|negotiate|special\s+rate|better\s+rate|chhut|savalat|savlat)\b",
     re.IGNORECASE,
 )
 _DISCOUNT_CUE_INDIC = (
@@ -250,6 +279,8 @@ def _message_explicitly_requests_discount(text: str) -> bool:
     raw = (text or "").strip()
     if not raw:
         return False
+    if extract_discount_pct_from_text(raw) is not None:
+        return True
     if _DISCOUNT_CUE_RE.search(raw):
         return True
     return any(cue in raw for cue in _DISCOUNT_CUE_INDIC)
@@ -582,12 +613,16 @@ def build_opspilot_graph(
             except json.JSONDecodeError:
                 history = []
 
+        seeded_escalated = bool(conv.escalated) if conv is not None else False
+        seeded_escalation_reason = (
+            "Existing escalation awaiting owner resolution" if seeded_escalated else None
+        )
         trace = _append_trace(
             state,
             "receive_message",
             t0,
             "ok",
-            f"Normalized {norm_phone}; loaded {len(history)} prior messages; cancelled {cancelled_count} pending follow-ups (reason=customer_replied)",
+            f"Normalized {norm_phone}; loaded {len(history)} prior messages; cancelled {cancelled_count} pending follow-ups (reason=customer_replied); seeded_escalated={seeded_escalated}",
         )
         return {
             "normalized_phone": norm_phone,
@@ -595,8 +630,8 @@ def build_opspilot_graph(
             "history": history,
             "actions_taken": [],
             "tags_to_apply": [],
-            "escalated": False,
-            "escalation_reason": None,
+            "escalated": seeded_escalated,
+            "escalation_reason": seeded_escalation_reason,
             "business_action_result": {},
             "scheduled_followups": [],
             "cancelled_followups_count": cancelled_count,
@@ -713,23 +748,19 @@ def build_opspilot_graph(
 
         msg_requests_discount = _message_explicitly_requests_discount(msg_text)
         if not msg_requests_discount:
-            # Never carry over stale discount_pct from conversation history on fresh quote requests
+            # Never carry over stale discount_pct from conversation history or advance/GST percentages
             entities.pop("discount_pct", None)
             discount_pct = 0.0
             escalation_reasons = [
                 r for r in escalation_reasons if "discount" not in r.lower()
             ]
         else:
-            discount_pct = _coerce_float_discount(entities.get("discount_pct"))
-            inline_disc_match = re.search(
-                r"(?:(\d+(?:\.\d+)?)\s*(?:%|percent\b|pct\b|प्रतिशत|टक्के)|discount(?:_pct)?\s*[:=]\s*(\d+(?:\.\d+)?))",
-                msg_text,
-                re.IGNORECASE,
-            )
-            if inline_disc_match and discount_pct == 0.0:
-                discount_pct = float(inline_disc_match.group(1) or inline_disc_match.group(2))
+            parsed_disc = extract_discount_pct_from_text(msg_text)
+            discount_pct = parsed_disc if parsed_disc is not None else _coerce_float_discount(entities.get("discount_pct"))
             if discount_pct > 0.0 or entities.get("discount_pct") is not None:
                 entities["discount_pct"] = discount_pct
+            else:
+                entities.pop("discount_pct", None)
         coerced_qty = _coerce_int_qty(entities.get("quantity"))
         if coerced_qty is not None:
             entities["quantity"] = coerced_qty
@@ -785,21 +816,57 @@ def build_opspilot_graph(
         if explicit_human_req and not escalation_reasons:
             escalation_reasons.append("Customer explicitly requested human/manager escalation")
 
-        payment_claimed = bool(entities.get("order_confirmed")) or any(
-            phrase in msg_lower for phrase in _PAYMENT_CLAIM_PHRASES
-        )
-        if payment_claimed:
-            entities["payment_claimed"] = True
-            pay_reason = "Customer reported payment/confirmation — requires owner verification"
-            if pay_reason not in escalation_reasons:
-                escalation_reasons.append(pay_reason)
-
         fake_owner_cmd = bool(_FAKE_OWNER_CMD_RE.search(msg_text))
         if fake_owner_cmd:
             entities["fake_owner_command"] = True
             cmd_reason = "Unauthorized owner command attempt from customer phone"
             if cmd_reason not in escalation_reasons:
                 escalation_reasons.append(cmd_reason)
+
+        norm_phone_q = state.get("normalized_phone") or ""
+        active_issued_quote = (
+            db.scalar(
+                select(Quotation)
+                .where(
+                    Quotation.phone == norm_phone_q,
+                    Quotation.status == "ISSUED",
+                )
+                .order_by(Quotation.created_at.desc())
+            )
+            if db is not None and norm_phone_q
+            else None
+        )
+        current_stage_val = str((state.get("contact") or {}).get("stage") or LeadStage.NEW_LEAD.value)
+        actual_payment_claim = _is_actual_payment_claim(msg_lower)
+        order_confirm_phrase = any(phrase in msg_lower for phrase in _ORDER_CONFIRM_ESCALATION_PHRASES)
+        quote_acceptance = (
+            active_issued_quote is not None
+            and current_stage_val not in (LeadStage.WON.value, LeadStage.LOST.value)
+            and not actual_payment_claim
+            and not fake_owner_cmd
+            and (_is_quote_acceptance_message(msg_text) or order_confirm_phrase)
+        )
+        if quote_acceptance and active_issued_quote is not None:
+            entities["quote_acceptance"] = True
+            entities["accepted_quote_id"] = active_issued_quote.quote_id
+            entities.pop("order_confirmed", None)
+            payment_claimed = False
+            escalation_reasons = [
+                r for r in escalation_reasons
+                if "ambiguous" not in r.lower() and "low confidence" not in r.lower()
+            ]
+            clamped_confidence = max(clamped_confidence, 0.90)
+        else:
+            payment_claimed = (
+                bool(entities.get("order_confirmed"))
+                or actual_payment_claim
+                or order_confirm_phrase
+            )
+            if payment_claimed:
+                entities["payment_claimed"] = True
+                pay_reason = "Customer reported payment/confirmation — requires owner verification"
+                if pay_reason not in escalation_reasons:
+                    escalation_reasons.append(pay_reason)
 
         secret_leak_attempt = bool(_SECRET_LEAK_RE.search(msg_text))
         if secret_leak_attempt:
@@ -845,9 +912,12 @@ def build_opspilot_graph(
 
         if fake_owner_cmd or secret_leak_attempt or negative_qty_attempt:
             effective_intent = Intent.GENERAL_SUPPORT
+        elif quote_acceptance:
+            effective_intent = Intent.PAYMENT_ENQUIRY
 
         llm_non_discount_escalation = bool(
             qual.needs_escalation
+            and not quote_acceptance
             and (
                 msg_requests_discount
                 or "discount" not in str(qual.escalation_reason or "").lower()
@@ -1058,44 +1128,89 @@ def build_opspilot_graph(
                 actions_taken.append("order_lookup")
 
             elif target_intent == Intent.PAYMENT_ENQUIRY.value:
-                latest_quote = db.scalar(
+                if entities.get("quote_acceptance"):
+                    issued_quote = db.scalar(
+                        select(Quotation)
+                        .where(
+                            Quotation.phone == norm_phone,
+                            Quotation.status == "ISSUED",
+                        )
+                        .order_by(Quotation.created_at.desc())
+                    )
+                    if issued_quote is not None:
+                        issued_quote.status = "ACCEPTED"
+                        db.flush()
+                        pay_res = actions_svc.generate_payment_link(
+                            phone=norm_phone,
+                            amount_inr=issued_quote.total_inr,
+                            reference_id=issued_quote.quote_id,
+                        )
+                        res = _to_json_safe(pay_res)
+                        res["action"] = "quote_accepted"
+                        res["quote_id"] = issued_quote.quote_id
+                        res["quote_status"] = "ACCEPTED"
+                        actions_taken.append("quote_accepted")
+                        actions_taken.append("payment_link_generated")
+                        return res
+
+                eligible_quote = db.scalar(
                     select(Quotation)
-                    .where(Quotation.phone == norm_phone)
+                    .where(
+                        Quotation.phone == norm_phone,
+                        Quotation.status.in_(("ISSUED", "ACCEPTED")),
+                    )
                     .order_by(Quotation.created_at.desc())
                 )
-                if latest_quote is not None:
+                if eligible_quote is not None:
                     pay_res = actions_svc.generate_payment_link(
                         phone=norm_phone,
-                        amount_inr=latest_quote.total_inr,
-                        reference_id=latest_quote.quote_id,
+                        amount_inr=eligible_quote.total_inr,
+                        reference_id=eligible_quote.quote_id,
                     )
                     res = _to_json_safe(pay_res)
                     actions_taken.append("payment_link_generated")
                 else:
-                    order_res = actions_svc.lookup_order(phone=norm_phone)
-                    pending_order = next(
-                        (
-                            o
-                            for o in (order_res.get("orders") or [])
-                            if o.get("payment_status") != "PAID"
-                        ),
-                        None,
-                    )
-                    if pending_order is not None:
-                        pay_res = actions_svc.generate_payment_link(
-                            phone=norm_phone,
-                            amount_inr=int(pending_order["amount_inr"]),
-                            reference_id=str(pending_order["order_id"]),
+                    pending_quote = db.scalar(
+                        select(Quotation)
+                        .where(
+                            Quotation.phone == norm_phone,
+                            Quotation.status == "PENDING_APPROVAL",
                         )
-                        res = _to_json_safe(pay_res)
-                        actions_taken.append("payment_link_generated")
-                    else:
+                        .order_by(Quotation.created_at.desc())
+                    )
+                    if pending_quote is not None:
                         res = {
-                            "action": "payment_link_unavailable",
-                            "found": False,
-                            "reason": "No open quotation or pending order found for this phone number.",
+                            "action": "payment_link_pending_approval",
+                            "quote_id": pending_quote.quote_id,
+                            "status": "PENDING_APPROVAL",
+                            "reason": "Your discount request is still awaiting owner approval. We will share the payment link once approved.",
                         }
-                        actions_taken.append("payment_lookup_empty")
+                        actions_taken.append("payment_link_blocked_pending_approval")
+                    else:
+                        order_res = actions_svc.lookup_order(phone=norm_phone)
+                        pending_order = next(
+                            (
+                                o
+                                for o in (order_res.get("orders") or [])
+                                if o.get("payment_status") != "PAID"
+                            ),
+                            None,
+                        )
+                        if pending_order is not None:
+                            pay_res = actions_svc.generate_payment_link(
+                                phone=norm_phone,
+                                amount_inr=int(pending_order["amount_inr"]),
+                                reference_id=str(pending_order["order_id"]),
+                            )
+                            res = _to_json_safe(pay_res)
+                            actions_taken.append("payment_link_generated")
+                        else:
+                            res = {
+                                "action": "payment_link_unavailable",
+                                "found": False,
+                                "reason": "No open quotation or pending order found for this phone number.",
+                            }
+                            actions_taken.append("payment_lookup_empty")
 
             return res
 
@@ -1151,10 +1266,15 @@ def build_opspilot_graph(
 
         current_stage = str(contact_dict.get("stage") or LeadStage.NEW_LEAD.value)
         msg_lower = str((state.get("event") or {}).get("text") or "").lower()
+        quote_accepted = "quote_accepted" in actions_taken
         payment_claimed = (
-            bool(entities.get("payment_claimed"))
-            or bool(entities.get("order_confirmed"))
-            or any(phrase in msg_lower for phrase in _PAYMENT_CLAIM_PHRASES)
+            not quote_accepted
+            and (
+                bool(entities.get("payment_claimed"))
+                or bool(entities.get("order_confirmed"))
+                or _is_actual_payment_claim(msg_lower)
+                or any(phrase in msg_lower for phrase in _ORDER_CONFIRM_ESCALATION_PHRASES)
+            )
         )
         secondary_res = action_res.get("secondary_action_result") or {}
         has_quote = bool(action_res.get("quote_id") or secondary_res.get("quote_id"))
@@ -1171,6 +1291,9 @@ def build_opspilot_graph(
             if _STAGE_RANK.get(current_stage, 0) < _STAGE_RANK[LeadStage.WON.value]:
                 target_stage = LeadStage.NEGOTIATION.value
             escalated = True
+        elif quote_accepted:
+            if _STAGE_RANK.get(current_stage, 0) < _STAGE_RANK[LeadStage.NEGOTIATION.value]:
+                target_stage = LeadStage.NEGOTIATION.value
         elif intent == Intent.DISCOUNT_REQUEST.value or requires_approval:
             if _STAGE_RANK.get(current_stage, 0) < _STAGE_RANK[LeadStage.WON.value]:
                 target_stage = LeadStage.NEGOTIATION.value

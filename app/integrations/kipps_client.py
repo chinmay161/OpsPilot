@@ -1744,7 +1744,15 @@ class LiveKippsClient:
         url = f"{self.base_url}/campaign/whatsapp-status/{clean_uuid}/"
         try:
             resp = self._http_get(url)
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                err_msg = f"HTTP {resp.status_code}: {(resp.text or '').strip()[:300]}"
+                logger.warning(
+                    "Kipps whatsapp-status polling failed for campaign %s: %s",
+                    clean_uuid,
+                    err_msg,
+                )
+                self.last_status_error = err_msg
+                return []
             data: Any = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
             err_msg = str(exc).strip() or type(exc).__name__

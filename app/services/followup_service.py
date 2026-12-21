@@ -636,15 +636,17 @@ class FollowUpService:
                     }
                 )
             action_result = self.kipps_client.handoff_to_human(job.phone, summary)
+            # GAP-13: Never set escalated=True when closing to LOST (auto_lost) or already in terminal stage
+            is_terminal = current_stage in (LeadStage.WON, LeadStage.LOST)
             if conv is not None:
-                conv.escalated = True
+                conv.escalated = False if (will_exhaust_sequence or is_terminal) else True
                 conv.summary_json = summary.model_dump_json()
             job.status = FollowUpStatus.ESCALATED.value
-            if not will_exhaust_sequence:
+            if not will_exhaust_sequence and not is_terminal:
                 self.kipps_client.update_stage_and_tags(
                     phone=job.phone,
                     stage=current_stage,
-                    add_tags=["Inactive Lead Escalated"],
+                    add_tags=["Inactive Lead Escalated", "Needs Human Review"],
                     custom_fields={
                         "inactive_lead_escalated": True,
                         "next_best_action": summary.next_best_action,
@@ -917,6 +919,25 @@ class FollowUpService:
                 "contact": updated_contact.model_dump(mode="json"),
             }
 
+        # GAP-13: Never escalate terminal stages (WON / LOST) on missed/failed voice calls
+        if current_stage in (LeadStage.WON, LeadStage.LOST):
+            cancelled = self.cancel_pending_followups(
+                norm_phone, reason=f"voice_{outcome_norm}"
+            )
+            if conv is not None:
+                conv.messages_json = json.dumps(messages, ensure_ascii=False)
+            self.db.commit()
+            return {
+                "phone": norm_phone,
+                "outcome": outcome_norm,
+                "action": "terminal_stage_ignored",
+                "stage": current_stage.value,
+                "cancelled_followups": cancelled,
+                "escalated": False,
+                "tags_applied": [],
+                "contact": contact.model_dump(mode="json"),
+            }
+
         # Failed / unanswered voice call -> immediate OWNER_ALERT & cancel remaining pending
         failure_brief = (
             f"Voice fallback outcome '{outcome_norm}' for {norm_phone}"
@@ -928,7 +949,7 @@ class FollowUpService:
         updated_contact = self.kipps_client.update_stage_and_tags(
             phone=norm_phone,
             stage=current_stage,
-            add_tags=["Voice Unanswered"],
+            add_tags=["Voice Unanswered", "Needs Human Review"],
             custom_fields={
                 "last_voice_outcome": outcome_norm,
                 "last_voice_call_id": call_id,
@@ -965,7 +986,7 @@ class FollowUpService:
             "stage": current_stage.value,
             "cancelled_followups": cancelled,
             "escalated": True,
-            "tags_applied": ["Voice Unanswered"],
+            "tags_applied": ["Voice Unanswered", "Needs Human Review"],
             "handoff_result": handoff_result,
             "contact": updated_contact.model_dump(mode="json"),
         }
@@ -1161,6 +1182,9 @@ class FollowUpService:
                 if row.replied_at is None:
                     row.replied_at = event_dt
 
+        prev_target_delivery_status = (
+            target_fu.delivery_status if target_fu is not None else None
+        )
         _apply_status(target_fu, norm_status)
         self._update_outbox_delivery(
             norm_phone,
@@ -1182,12 +1206,22 @@ class FollowUpService:
             self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
 
         elif norm_status in ("DELIVERED", "READ"):
+            is_escalated = bool(conv is not None and conv.escalated)
             existing_nudge = self.db.scalar(
                 select(FollowUp).where(
                     FollowUp.phone == norm_phone,
                     FollowUp.template_name == _SILENT_NUDGE_TEMPLATE,
                     FollowUp.status.in_((FollowUpStatus.PENDING.value, "SCHEDULED")),
                 )
+            )
+            pending_standard_step = self.db.scalar(
+                select(FollowUp)
+                .where(
+                    FollowUp.phone == norm_phone,
+                    FollowUp.step_number >= 1,
+                    FollowUp.status.in_((FollowUpStatus.PENDING.value, "SCHEDULED")),
+                )
+                .order_by(FollowUp.step_number.asc(), FollowUp.scheduled_for.asc())
             )
             if existing_nudge is not None:
                 _apply_status(existing_nudge, norm_status)
@@ -1196,33 +1230,64 @@ class FollowUpService:
                     "(silent-buyer nudge already armed)"
                 )
                 self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
+            elif is_escalated:
+                # GAP-12: Never arm silent-buyer nudges while escalated
+                audit_note = (
+                    f"[Delivery Event -> {norm_status}] Recorded status "
+                    "(skipped nudge; conversation is escalated)"
+                )
+                self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
             elif (
                 current_stage not in (LeadStage.WON, LeadStage.LOST)
                 and not self._has_customer_reply_since(conv, event_dt)
             ):
-                nudge_msg = _localized_silent_nudge_message(base_lang, customer_name, quote_id)
-                nudge_row = FollowUp(
-                    id=f"fu_{uuid4().hex[:12]}",
-                    phone=norm_phone,
-                    step_number=0,
-                    channel=FollowUpChannel.WHATSAPP.value,
-                    scheduled_for=event_dt + timedelta(hours=silent_hours),
-                    message_template=nudge_msg,
-                    requires_template=True,
-                    template_name=_SILENT_NUDGE_TEMPLATE,
-                    status=FollowUpStatus.PENDING.value,
-                    delivery_status=norm_status,
-                    delivered_at=event_dt,
-                    read_at=event_dt if norm_status == "READ" else None,
-                )
-                self.db.add(nudge_row)
-                self.db.flush()
-                armed_followup = _serialize_followup(nudge_row)
-                audit_note = (
-                    f"[Delivery Event -> {norm_status}] Armed silent-buyer nudge "
-                    f"(+{silent_hours}h if no reply)"
-                )
-                self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
+                if pending_standard_step is not None:
+                    # GAP-12: Reschedule existing pending Step 1 instead of spawning parallel step=0
+                    prior_step_status = (
+                        prev_target_delivery_status
+                        if pending_standard_step is target_fu
+                        else pending_standard_step.delivery_status
+                    )
+                    already_armed = prior_step_status in ("DELIVERED", "READ")
+                    _apply_status(pending_standard_step, norm_status)
+                    if already_armed:
+                        audit_note = (
+                            f"[Delivery Event -> {norm_status}] Updated delivery status "
+                            f"on follow-up step {pending_standard_step.step_number}"
+                        )
+                    else:
+                        pending_standard_step.scheduled_for = event_dt + timedelta(hours=silent_hours)
+                        self.db.flush()
+                        armed_followup = _serialize_followup(pending_standard_step)
+                        audit_note = (
+                            f"[Delivery Event -> {norm_status}] Rescheduled follow-up step "
+                            f"{pending_standard_step.step_number} to +{silent_hours}h"
+                        )
+                    self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
+                else:
+                    nudge_msg = _localized_silent_nudge_message(base_lang, customer_name, quote_id)
+                    nudge_row = FollowUp(
+                        id=f"fu_{uuid4().hex[:12]}",
+                        phone=norm_phone,
+                        step_number=0,
+                        channel=FollowUpChannel.WHATSAPP.value,
+                        scheduled_for=event_dt + timedelta(hours=silent_hours),
+                        message_template=nudge_msg,
+                        requires_template=True,
+                        template_name=_SILENT_NUDGE_TEMPLATE,
+                        status=FollowUpStatus.PENDING.value,
+                        delivery_status=norm_status,
+                        delivered_at=event_dt,
+                        read_at=event_dt if norm_status == "READ" else None,
+                    )
+                    self.db.add(nudge_row)
+                    self.db.flush()
+                    armed_followup = _serialize_followup(nudge_row)
+                    audit_note = (
+                        f"[Delivery Event -> {norm_status}] Armed silent-buyer nudge "
+                        f"(+{silent_hours}h if no reply)"
+                    )
+                    self._append_delivery_audit(conv, audit_note, ts_iso, "ok")
             else:
                 audit_note = (
                     f"[Delivery Event -> {norm_status}] Recorded status "

@@ -212,10 +212,10 @@ def test_resolve_escalation_and_demo_reset_preserves_usage_log(dashboard_client)
         )
         db.commit()
 
-    # 404 on unknown phone
+    # 404 on unknown phone (with payment_verified=True so the WON guard passes)
     missing = client.post(
         "/api/v1/conversations/9000000000/resolve",
-        json={"resolution_note": "Unknown", "next_stage": "WON"},
+        json={"resolution_note": "Unknown", "next_stage": "WON", "payment_verified": True},
     )
     assert missing.status_code == 404
 
@@ -225,6 +225,7 @@ def test_resolve_escalation_and_demo_reset_preserves_usage_log(dashboard_client)
         json={
             "resolution_note": "Approved 15% custom discount and payment collected",
             "next_stage": "WON",
+            "payment_verified": True,
         },
     )
     assert res_resp.status_code == 200

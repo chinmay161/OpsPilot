@@ -378,7 +378,7 @@ def test_demo_fast_forward_steps_1_to_4(api_client) -> None:
     assert "Voice Fallback Triggered" in s3_data["contact"]["tags"]
     assert any(m["channel"] == "voice" for m in outbox)
 
-    # Step 4: Owner Alert escalation
+    # Step 4: Owner Alert -> auto-closes exhausted lead to LOST without contradictory escalated=True (GAP-13)
     s4 = client.post(f"/api/v1/demo/fast-forward/{phone}")
     assert s4.status_code == 200
     s4_data = s4.json()
@@ -386,13 +386,17 @@ def test_demo_fast_forward_steps_1_to_4(api_client) -> None:
     assert s4_data["executed"][0]["channel"] == FollowUpChannel.OWNER_ALERT.value
     assert s4_data["executed"][0]["status"] == FollowUpStatus.ESCALATED.value
     assert s4_data["executed"][0]["remaining_pending"] == 0
-    assert s4_data["escalated"] is True
-    assert "Inactive Lead Escalated" in s4_data["contact"]["tags"]
+    assert s4_data["executed"][0]["auto_lost"] is True
+    assert s4_data["executed"][0]["stage"] == LeadStage.LOST.value
+    assert s4_data["contact"]["stage"] == LeadStage.LOST.value
+    assert s4_data["escalated"] is False
+    assert "Auto-Lost" in s4_data["contact"]["tags"]
     assert any(m["channel"] == "human_handoff" for m in outbox)
 
     with SessionLocal() as db:
         conv = db.scalar(select(Conversation).where(Conversation.phone == f"+91{phone}"))
-        assert conv is not None and conv.escalated is True
+        assert conv is not None and conv.escalated is False
+        assert conv.stage == LeadStage.LOST.value
 
 
 # ---------------------------------------------------------------------------

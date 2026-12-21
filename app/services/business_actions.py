@@ -88,10 +88,13 @@ class BusinessActionsService:
         if item is None:
             raise ValueError(f"Unknown SKU: {sku!r}")
 
-        if requested_discount_pct == 0 and quantity >= item.bulk_min_qty:
-            applied_discount_pct = Decimal(str(item.bulk_discount_pct))
+        # GAP-15: Never penalize bulk buyers who request less than their eligible bulk tier
+        req_discount_dec = Decimal(str(requested_discount_pct))
+        if quantity >= item.bulk_min_qty:
+            bulk_discount_dec = Decimal(str(item.bulk_discount_pct))
+            applied_discount_pct = max(req_discount_dec, bulk_discount_dec)
         else:
-            applied_discount_pct = Decimal(str(requested_discount_pct))
+            applied_discount_pct = req_discount_dec
 
         requires_approval = applied_discount_pct > Decimal(
             str(self.config.max_auto_discount_pct)
@@ -124,6 +127,16 @@ class BusinessActionsService:
                 "estimated_dispatch_days": estimated_dispatch_days,
             }
         ]
+
+        # GAP-14: Supersede prior ISSUED quotes when issuing a new quotation for the same contact
+        if status == "ISSUED":
+            for prior_q in self.db.scalars(
+                select(Quotation).where(
+                    Quotation.phone == norm_phone,
+                    Quotation.status == "ISSUED",
+                )
+            ):
+                prior_q.status = "SUPERSEDED"
 
         quotation = Quotation(
             quote_id=quote_id,

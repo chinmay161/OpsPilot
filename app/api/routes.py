@@ -279,10 +279,19 @@ def _try_handle_owner_command(
         return None
 
     counter_discount_pct: Optional[float] = None
-    counter_match = _OWNER_COUNTER_PCT_RE.match(event.text or "")
+    # GAP-05: Match COUNTER <phone> <pct> BEFORE COUNTER <pct> so a 10-digit phone is never parsed as %
     counter_phone_match = _OWNER_COUNTER_PHONE_PCT_RE.match(event.text or "")
+    counter_match = _OWNER_COUNTER_PCT_RE.match(event.text or "")
 
-    if counter_match:
+    if counter_phone_match:
+        cmd = "COUNTER"
+        target_raw = counter_phone_match.group(1).strip()
+        counter_discount_pct = float(counter_phone_match.group(2))
+        note = (counter_phone_match.group(3) or "").strip() or (
+            f"Owner WhatsApp counter-offer: {counter_discount_pct:g}%"
+        )
+        target_stage = LeadStage.NEGOTIATION
+    elif counter_match:
         cmd = "COUNTER"
         counter_discount_pct = float(counter_match.group(1))
         note = (counter_match.group(2) or "").strip() or (
@@ -305,14 +314,6 @@ def _try_handle_owner_command(
                 "error": "no_active_conversation",
             }
         target_raw = latest_esc.phone
-    elif counter_phone_match:
-        cmd = "COUNTER"
-        target_raw = counter_phone_match.group(1).strip()
-        counter_discount_pct = float(counter_phone_match.group(2))
-        note = (counter_phone_match.group(3) or "").strip() or (
-            f"Owner WhatsApp counter-offer: {counter_discount_pct:g}%"
-        )
-        target_stage = LeadStage.NEGOTIATION
     else:
         match = _OWNER_CMD_RE.match(event.text or "")
         if not match:
@@ -534,6 +535,53 @@ def tool_generate_quotation(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    # GAP-08: Ensure /tools/quotation also escalates the conversation when discount exceeds cap
+    if quote.get("requires_approval"):
+        norm_phone = normalize_phone(payload.phone)
+        conv = db.scalar(
+            select(Conversation)
+            .where(Conversation.phone == norm_phone)
+            .order_by(Conversation.updated_at.desc())
+        )
+        reason_text = (
+            f"Quotation {quote['quote_id']} requested {quote['discount_pct']}% discount "
+            "exceeding auto-approval limit."
+        )
+        if conv is None:
+            conv = Conversation(
+                id=f"conv_{uuid4().hex[:12]}",
+                phone=norm_phone,
+                stage=LeadStage.NEGOTIATION.value,
+                language="en",
+                messages_json="[]",
+                trace_json="[]",
+                summary_json=json.dumps(
+                    {
+                        "intent": "DISCOUNT_REQUEST",
+                        "current_stage": LeadStage.NEGOTIATION.value,
+                        "actions_taken": [f"quotation_generated:{quote['quote_id']}"],
+                        "next_best_action": f"Review pending approval quotation {quote['quote_id']}.",
+                        "owner_brief": reason_text,
+                    }
+                ),
+                escalated=True,
+            )
+            db.add(conv)
+        else:
+            conv.escalated = True
+            if conv.stage not in (LeadStage.WON.value, LeadStage.LOST.value):
+                conv.stage = LeadStage.NEGOTIATION.value
+        mirror = db.get(ContactMirror, norm_phone)
+        if mirror is not None:
+            try:
+                contact = KippsContact.model_validate_json(mirror.data_json)
+                if "Needs Human Review" not in contact.tags:
+                    mirror.data_json = contact.model_copy(
+                        update={"tags": [*contact.tags, "Needs Human Review"]}
+                    ).model_dump_json()
+            except Exception:
+                pass
+        db.commit()
     return _to_json_safe(quote)
 
 
