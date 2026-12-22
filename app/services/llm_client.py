@@ -876,7 +876,7 @@ class LLMClient:
                 api_key,
                 max_tokens=max_tokens,
                 reasoning_effort=reasoning_effort,
-                json_mode=True,
+                json_mode=False,
             )
             response = self._invoke_completion(
                 task=task,

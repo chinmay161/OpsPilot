@@ -360,6 +360,8 @@ def test_llm_client_reasoning_effort_low_default_timeout_and_fallback(
     assert out1 == "Fallback OK"
     assert "reasoning_effort" in fallback_calls[0]
     assert "reasoning_effort" not in fallback_calls[1]
+    assert "response_format" not in fallback_calls[0]
+    assert "response_format" not in fallback_calls[1]
 
     # Second call on the same model skips reasoning_effort directly (no wasted round-trip)
     fallback_calls.clear()
