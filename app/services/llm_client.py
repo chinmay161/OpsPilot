@@ -335,12 +335,19 @@ class LLMClient:
         reasoning_effort: Optional[str] = None,
         json_mode: bool = False,
     ) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {"timeout": self.timeout_seconds}
+        kwargs: dict[str, Any] = {
+            "timeout": self.timeout_seconds,
+            "num_retries": 0,
+        }
         if api_key:
             kwargs["api_key"] = api_key
         if max_tokens is not None:
             kwargs["max_tokens"] = int(max_tokens)
         provider = _detect_provider(model)
+        # OpenAI Python SDK (used by LiteLLM for groq/ and openai/) defaults to max_retries=2,
+        # which silently multiplies timeouts/429s into 3x calls with backoff before raising.
+        if provider in ("groq", "openai"):
+            kwargs["max_retries"] = 0
         if reasoning_effort:
             with self._unsupported_lock:
                 skip_reasoning = model in self._models_without_reasoning_effort
@@ -409,11 +416,12 @@ class LLMClient:
                     continue
 
                 logger.info(
-                    "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=error",
+                    "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=error err=%s",
                     task,
                     model,
                     attempt,
                     elapsed_ms,
+                    type(exc).__name__,
                 )
                 raise
 

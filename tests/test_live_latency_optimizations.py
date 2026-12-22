@@ -289,8 +289,11 @@ def test_llm_client_reasoning_effort_low_default_timeout_and_fallback(
     assert seen_kwargs[0]["reasoning_effort"] == "low"
     assert seen_kwargs[0]["allowed_openai_params"] == ["reasoning_effort"]
     assert seen_kwargs[0]["response_format"] == {"type": "json_object"}
+    assert seen_kwargs[0]["num_retries"] == 0
+    assert seen_kwargs[0]["max_retries"] == 0
     assert seen_kwargs[0]["max_tokens"] == 768
     assert seen_kwargs[0]["timeout"] == 4.0
+    assert settings.LLM_KEY_RETRIES == 0
     assert any(
         "[LLM] task=analyze_and_qualify model=groq/openai/gpt-oss-120b attempt=1 elapsed_ms="
         in r.getMessage()

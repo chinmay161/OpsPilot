@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     OPENAI_API_KEYS: str = ""
     GROQ_API_KEY: str = ""
     GROQ_API_KEYS: str = ""
-    LLM_KEY_RETRIES: int = Field(default=1, ge=0)
+    LLM_KEY_RETRIES: int = Field(default=0, ge=0)
     LLM_RETRY_DELAY_SECONDS: float = Field(default=0.25, ge=0.0)
     LLM_KEY_COOLDOWN_SECONDS: int = Field(default=60, ge=0)
     LLM_TIMEOUT_SECONDS: float = Field(default=4.0, ge=0.5)
