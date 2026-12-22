@@ -6,7 +6,7 @@ import hmac
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional, Union
 from uuid import uuid4
@@ -86,6 +86,120 @@ def _mask_phone_for_log(val: Any) -> str:
     if len(digits) >= 4:
         return f"***{digits[-4:]}"
     return raw
+
+
+_GENERIC_CALLER_NAMES = frozenset({"", "unknown", "customer", "user", "anonymous", "none", "null", "n/a", "na"})
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _extract_contact_id(raw_body: dict[str, Any]) -> Optional[str]:
+    """Extract a non-empty contact_id from top-level or nested contact/data objects."""
+    candidates: list[Any] = [raw_body.get("contact_id")]
+    for nested_key in ("contact", "sender", "user", "data"):
+        nested = raw_body.get(nested_key)
+        if isinstance(nested, dict):
+            candidates.append(nested.get("contact_id"))
+            if nested_key == "contact":
+                candidates.append(nested.get("id"))
+    for val in candidates:
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _resolve_caller_by_contact_id_or_name(
+    db: Session,
+    raw_body: dict[str, Any],
+    sender_name: Optional[str],
+) -> Optional[tuple[str, Optional[str], str]]:
+    """Instant local ContactMirror lookup by kipps_contact_id or unique case-insensitive name."""
+    contact_id = _extract_contact_id(raw_body)
+    if contact_id:
+        matches = list(
+            db.scalars(
+                select(ContactMirror).where(
+                    ContactMirror.kipps_contact_id == contact_id
+                )
+            )
+        )
+        real_matches = [m for m in matches if not is_unresolved_phone(m.phone)]
+        if len(real_matches) == 1:
+            row = real_matches[0]
+            name: Optional[str] = None
+            try:
+                name = KippsContact.model_validate_json(row.data_json).name
+            except Exception:
+                name = None
+            return row.phone, name, "contact_id"
+
+    name_candidates = (
+        raw_body.get("customer_name"),
+        raw_body.get("name"),
+        sender_name,
+    )
+    target_name = ""
+    for cand in name_candidates:
+        if isinstance(cand, str):
+            cleaned = cand.strip()
+            if cleaned and cleaned.lower() not in _GENERIC_CALLER_NAMES:
+                target_name = cleaned.lower()
+                break
+    if not target_name:
+        return None
+
+    matched_rows: dict[str, Optional[str]] = {}
+    for row in db.scalars(select(ContactMirror)):
+        if is_unresolved_phone(row.phone):
+            continue
+        try:
+            contact = KippsContact.model_validate_json(row.data_json)
+        except Exception:
+            continue
+        cname = (contact.name or "").strip()
+        if cname and cname.lower() == target_name:
+            matched_rows[row.phone] = cname
+
+    if len(matched_rows) == 1:
+        phone, cname = next(iter(matched_rows.items()))
+        return phone, cname, "customer_name"
+    return None
+
+
+def _resolve_caller_from_unique_recent_conversation(
+    db: Session,
+    window_minutes: int = 5,
+) -> Optional[tuple[str, Optional[str]]]:
+    """Last-resort fallback: return phone if exactly 1 real conversation was active in last N minutes."""
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=window_minutes)
+    recent_convs = list(
+        db.scalars(
+            select(Conversation).order_by(Conversation.updated_at.desc()).limit(25)
+        )
+    )
+    active_phones: set[str] = set()
+    for conv in recent_convs:
+        if is_unresolved_phone(conv.phone):
+            continue
+        if conv.updated_at is None:
+            continue
+        if _as_utc(conv.updated_at) >= cutoff:
+            active_phones.add(conv.phone)
+    if len(active_phones) != 1:
+        return None
+    phone = next(iter(active_phones))
+    name: Optional[str] = None
+    mirror = db.get(ContactMirror, phone)
+    if mirror is not None:
+        try:
+            name = KippsContact.model_validate_json(mirror.data_json).name
+        except Exception:
+            name = None
+    return phone, name
 
 
 def _resolve_caller_from_local_db(
@@ -471,46 +585,101 @@ def process_ops_message(
     resolved_name = (payload.sender_name or "").strip() or None
 
     if is_unresolved_phone(resolved_phone):
+        non_empty_keys = [
+            k
+            for k, v in raw_body.items()
+            if k not in ("message", "text", "body", "content")
+            and v is not None
+            and (not isinstance(v, str) or v.strip() != "")
+        ]
+        logger.warning(
+            "Missing/placeholder phone on /ops/process: keys=%s customer_name=%r name=%r "
+            "session_id=%r conversation_id=%r contact_id=%r phone=%s from=%s",
+            non_empty_keys,
+            raw_body.get("customer_name"),
+            raw_body.get("name"),
+            raw_body.get("session_id"),
+            raw_body.get("conversation_id"),
+            _extract_contact_id(raw_body) or "<none>",
+            _mask_phone_for_log(raw_body.get("phone")),
+            _mask_phone_for_log(raw_body.get("from")),
+        )
+
         alt_phone = _extract_alt_caller_phone(raw_body, request.headers)
         if alt_phone:
-            logger.info("Resolved caller phone from request body/headers: %s", alt_phone)
+            logger.info("Resolved caller phone from request body/headers: %s", _mask_phone_for_log(alt_phone))
             resolved_phone = alt_phone
-        elif settings.KIPPS_MODE == "live" and isinstance(kipps_client, LiveKippsClient):
-            local_match = _resolve_caller_from_local_db(db, payload.text)
-            if local_match is not None:
-                fb_phone, fb_name = local_match
+        else:
+            # 1. Instant local DB match (<10 ms) by contact_id or unique customer_name
+            cm_match = _resolve_caller_by_contact_id_or_name(db, raw_body, resolved_name)
+            if cm_match is not None:
+                fb_phone, fb_name, matched_by = cm_match
                 logger.info(
-                    "Resolved caller phone from local DB (phone=%s, name=%s)",
+                    "Resolved caller phone from local ContactMirror via %s (phone=%s, name=%s)",
+                    matched_by,
                     _mask_phone_for_log(fb_phone),
                     fb_name or "",
                 )
                 resolved_phone = fb_phone
                 if fb_name and (
                     not resolved_name
-                    or resolved_name.lower() in ("unknown", "customer", "user")
+                    or resolved_name.lower() in _GENERIC_CALLER_NAMES
                 ):
                     resolved_name = fb_name
-            else:
-                logger.warning(
-                    "Triggering Kipps caller fallback (phone=%s, from=%s, contact_id=%s)",
-                    _mask_phone_for_log(raw_body.get("phone")),
-                    _mask_phone_for_log(raw_body.get("from")),
-                    str(raw_body.get("contact_id") or "<none>").strip(),
-                )
-                fallback = kipps_client.resolve_recent_whatsapp_caller(text=payload.text)
-                if fallback is not None:
-                    fb_phone, fb_name = fallback
+            elif settings.KIPPS_MODE == "live" and isinstance(kipps_client, LiveKippsClient):
+                # 2. Local recent message text match
+                local_match = _resolve_caller_from_local_db(db, payload.text)
+                if local_match is not None:
+                    fb_phone, fb_name = local_match
                     logger.info(
-                        "Resolved caller phone from Kipps API: %s (name=%s)",
+                        "Resolved caller phone from local DB (phone=%s, name=%s)",
                         _mask_phone_for_log(fb_phone),
-                        fb_name,
+                        fb_name or "",
                     )
                     resolved_phone = fb_phone
                     if fb_name and (
                         not resolved_name
-                        or resolved_name.lower() in ("unknown", "customer", "user")
+                        or resolved_name.lower() in _GENERIC_CALLER_NAMES
                     ):
                         resolved_name = fb_name
+                else:
+                    # 3. Kipps REST fallback (capped at 4.0s per call, no double-timeout chaining)
+                    logger.warning(
+                        "Triggering Kipps caller fallback (phone=%s, from=%s, contact_id=%s)",
+                        _mask_phone_for_log(raw_body.get("phone")),
+                        _mask_phone_for_log(raw_body.get("from")),
+                        _extract_contact_id(raw_body) or "<none>",
+                    )
+                    fallback = kipps_client.resolve_recent_whatsapp_caller(text=payload.text)
+                    if fallback is not None:
+                        fb_phone, fb_name = fallback
+                        logger.info(
+                            "Resolved caller phone from Kipps API: %s (name=%s)",
+                            _mask_phone_for_log(fb_phone),
+                            fb_name,
+                        )
+                        resolved_phone = fb_phone
+                        if fb_name and (
+                            not resolved_name
+                            or resolved_name.lower() in _GENERIC_CALLER_NAMES
+                        ):
+                            resolved_name = fb_name
+                    else:
+                        # 4. Last-resort live recency fallback: unique active conversation in last 5 min
+                        recent_match = _resolve_caller_from_unique_recent_conversation(
+                            db, window_minutes=5
+                        )
+                        if recent_match is not None:
+                            fb_phone, fb_name = recent_match
+                            logger.warning(
+                                "Resolved empty Kipps phone via unique 5-min active conversation fallback"
+                            )
+                            resolved_phone = fb_phone
+                            if fb_name and (
+                                not resolved_name
+                                or resolved_name.lower() in _GENERIC_CALLER_NAMES
+                            ):
+                                resolved_name = fb_name
 
     if is_unresolved_phone(resolved_phone):
         # Preserve valid placeholder phone in mock/offline calls so existing smoke tests pass;

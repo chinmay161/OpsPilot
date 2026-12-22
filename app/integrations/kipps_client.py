@@ -705,8 +705,8 @@ def _parse_remote_contact(remote: dict[str, Any], fallback_phone: str) -> KippsC
 
 
 _DEFAULT_HTTP_TIMEOUT_SECONDS = 3.0
-_HOT_PATH_FALLBACK_TIMEOUT_SECONDS = 2.0
-_FALLBACK_TOTAL_BUDGET_SECONDS = 2.5
+_HOT_PATH_FALLBACK_TIMEOUT_SECONDS = 4.0
+_FALLBACK_TOTAL_BUDGET_SECONDS = 4.5
 
 
 class LiveKippsClient:
@@ -1087,7 +1087,7 @@ class LiveKippsClient:
     ) -> Optional[tuple[str, Optional[str]]]:
         """Resolve the real WhatsApp caller (phone, name) via read-only Kipps APIs.
 
-        Caps per-call timeout at <= 2.0s and total hot-path budget at <= 2.5s.
+        Caps per-call timeout at <= 4.0s and total hot-path budget at <= 4.5s.
         On a read/connect timeout from the primary endpoint, returns None immediately
         instead of chaining a second blocking timeout.
         """

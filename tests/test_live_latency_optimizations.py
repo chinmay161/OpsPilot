@@ -395,7 +395,7 @@ def test_kipps_caller_fallback_fails_fast_and_skips_when_phone_valid_or_local(
     monkeypatch.setenv("OPSPILOT_API_KEY", "")
     get_settings.cache_clear()
 
-    # 1. Hanging primary fallback uses <=2.0s timeout and does NOT chain contacts list fallback
+    # 1. Hanging primary fallback uses <=4.0s timeout and does NOT chain contacts list fallback
     seen_timeouts: list[tuple[str, Any]] = []
 
     def timeout_get(url: str, headers=None, params=None, timeout=None):
@@ -408,7 +408,7 @@ def test_kipps_caller_fallback_fails_fast_and_skips_when_phone_valid_or_local(
         assert live.resolve_recent_whatsapp_caller(text="hello") is None
         assert len(seen_timeouts) == 1
         assert "/integrations/whatsapp-conversation-by-number/" in seen_timeouts[0][0]
-        assert float(seen_timeouts[0][1]) <= 2.0
+        assert float(seen_timeouts[0][1]) <= 4.0
 
         # 2. Brand-new phone with local_only=True skips remote GET completely
         seen_timeouts.clear()
@@ -459,6 +459,155 @@ def test_kipps_caller_fallback_fails_fast_and_skips_when_phone_valid_or_local(
             assert resp2.status_code == 200
             assert resp2.json()["contact"]["phone"] == "+919152792707"
             assert route_http_calls == []
+    finally:
+        get_settings.cache_clear()
+        engine.dispose()
+
+
+def test_missing_phone_local_name_and_5min_active_conversation_fallbacks(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    import app.main as main_module
+    from app.core.config import get_settings
+
+    engine, TestingSessionLocal = _make_session_factory(tmp_path, "empty_phone_fb.db")
+    monkeypatch.setattr(db_session_module, "engine", engine)
+    monkeypatch.setattr(db_session_module, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(main_module, "init_db", lambda: init_db(target_engine=engine))
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'empty_phone_fb.db').as_posix()}")
+    monkeypatch.setenv("KIPPS_MODE", "live")
+    monkeypatch.setenv("KIPPS_API_KEY", "kipps-test-key")
+    monkeypatch.setenv("LLM_MODE", "mock")
+    monkeypatch.setenv("OPSPILOT_API_KEY", "")
+    get_settings.cache_clear()
+
+    http_calls: list[str] = []
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        http_calls.append(str(request.url))
+        raise httpx.ReadTimeout("The read operation timed out")
+
+    def make_client(db, settings=None):
+        return LiveKippsClient(
+            db,
+            settings=settings or get_settings(),
+            http_client=httpx.Client(transport=httpx.MockTransport(timeout_handler)),
+        )
+
+    monkeypatch.setattr("app.api.routes.get_kipps_client", make_client)
+    monkeypatch.setattr("app.graph.workflow._dispatch_deferred_kipps_jobs", lambda *a, **k: None)
+
+    try:
+        with TestClient(main_module.app) as client:
+            # A. Mock mode stays strict -> 422 on missing phone
+            monkeypatch.setenv("KIPPS_MODE", "mock")
+            get_settings.cache_clear()
+            r_mock = client.post(
+                "/api/v1/ops/process",
+                json={"message_id": "mock-miss-1", "phone": "", "text": "Hello"},
+            )
+            assert r_mock.status_code == 422
+
+            # Switch back to live mode
+            monkeypatch.setenv("KIPPS_MODE", "live")
+            get_settings.cache_clear()
+
+            # B. 0 active conversations & Kipps REST timeout -> 422
+            r_zero = client.post(
+                "/api/v1/ops/process",
+                json={"message_id": "live-zero-1", "phone": "", "text": "Any update?"},
+            )
+            assert r_zero.status_code == 422
+
+            # Seed 1 unique ContactMirror + recent Conversation (2 min ago)
+            now = datetime.now(timezone.utc)
+            with TestingSessionLocal() as db:
+                db.add(
+                    ContactMirror(
+                        phone="+919152792707",
+                        kipps_contact_id="kipps-uuid-chinmay",
+                        data_json=KippsContact(
+                            phone="+919152792707",
+                            name="Chinmay Joshi",
+                            stage=LeadStage.QUOTATION_SENT,
+                        ).model_dump_json(),
+                    )
+                )
+                db.add(
+                    Conversation(
+                        id="conv_active_1",
+                        phone="+919152792707",
+                        stage=LeadStage.QUOTATION_SENT.value,
+                        language="en",
+                        messages_json=json.dumps([{"role": "user", "text": "Need desks"}]),
+                        trace_json="[]",
+                        escalated=False,
+                        updated_at=now - timedelta(minutes=2),
+                    )
+                )
+                db.commit()
+
+            # C. Missing phone with matching customer_name resolves locally with 0 HTTP calls
+            http_calls.clear()
+            r_name = client.post(
+                "/api/v1/ops/process",
+                json={
+                    "message_id": "live-name-1",
+                    "phone": "",
+                    "customer_name": "chinmay joshi",
+                    "text": "Unrelated follow-up text",
+                },
+            )
+            assert r_name.status_code == 200
+            assert r_name.json()["contact"]["phone"] == "+919152792707"
+            assert http_calls == []
+
+            # D. Missing phone + no name/text match + Kipps REST timeout -> resolves unique 5-min active conversation
+            http_calls.clear()
+            with caplog.at_level(logging.WARNING):
+                r_recent = client.post(
+                    "/api/v1/ops/process",
+                    json={
+                        "message_id": "live-recent-1",
+                        "phone": "",
+                        "text": "Haan confirm karo",
+                    },
+                )
+            assert r_recent.status_code == 200
+            assert r_recent.json()["contact"]["phone"] == "+919152792707"
+            assert any(
+                "Resolved empty Kipps phone via unique 5-min active conversation fallback"
+                in rec.getMessage()
+                for rec in caplog.records
+            )
+
+            # E. >=2 distinct active conversations in last 5 min -> still returns 422
+            with TestingSessionLocal() as db:
+                db.add(
+                    Conversation(
+                        id="conv_active_2",
+                        phone="+919988776655",
+                        stage=LeadStage.QUALIFIED.value,
+                        language="en",
+                        messages_json=json.dumps([{"role": "user", "text": "Chairs?"}]),
+                        trace_json="[]",
+                        escalated=False,
+                        updated_at=now - timedelta(minutes=1),
+                    )
+                )
+                db.commit()
+
+            r_ambig = client.post(
+                "/api/v1/ops/process",
+                json={
+                    "message_id": "live-ambig-1",
+                    "phone": "",
+                    "text": "Totally unrelated message",
+                },
+            )
+            assert r_ambig.status_code == 422
     finally:
         get_settings.cache_clear()
         engine.dispose()
