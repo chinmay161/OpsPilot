@@ -756,7 +756,7 @@ def build_opspilot_graph(
         event = state["event"]
         sender_name = event.get("sender_name")
 
-        existing = kipps.get_contact_by_phone(norm_phone)
+        existing = kipps.get_contact_by_phone(norm_phone, local_only=should_defer_remote)
         if existing is None:
             new_contact_kwargs: dict[str, Any] = {
                 "phone": norm_phone,

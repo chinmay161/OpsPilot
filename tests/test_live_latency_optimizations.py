@@ -375,3 +375,90 @@ def test_llm_client_reasoning_effort_low_default_timeout_and_fallback(
     assert out2 == "Fallback OK"
     assert len(fallback_calls) == 1
     assert "reasoning_effort" not in fallback_calls[0]
+
+
+def test_kipps_caller_fallback_fails_fast_and_skips_when_phone_valid_or_local(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+    import app.main as main_module
+    from app.core.config import get_settings
+
+    engine, TestingSessionLocal = _make_session_factory(tmp_path, "fallback_fast.db")
+    monkeypatch.setattr(db_session_module, "engine", engine)
+    monkeypatch.setattr(db_session_module, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(main_module, "init_db", lambda: init_db(target_engine=engine))
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'fallback_fast.db').as_posix()}")
+    monkeypatch.setenv("KIPPS_MODE", "live")
+    monkeypatch.setenv("KIPPS_API_KEY", "kipps-test-key")
+    monkeypatch.setenv("LLM_MODE", "mock")
+    monkeypatch.setenv("OPSPILOT_API_KEY", "")
+    get_settings.cache_clear()
+
+    # 1. Hanging primary fallback uses <=2.0s timeout and does NOT chain contacts list fallback
+    seen_timeouts: list[tuple[str, Any]] = []
+
+    def timeout_get(url: str, headers=None, params=None, timeout=None):
+        seen_timeouts.append((url, timeout))
+        raise httpx.ReadTimeout("The read operation timed out")
+
+    with TestingSessionLocal() as db:
+        live = LiveKippsClient(db, settings=get_settings())
+        monkeypatch.setattr(live, "_http_get", timeout_get)
+        assert live.resolve_recent_whatsapp_caller(text="hello") is None
+        assert len(seen_timeouts) == 1
+        assert "/integrations/whatsapp-conversation-by-number/" in seen_timeouts[0][0]
+        assert float(seen_timeouts[0][1]) <= 2.0
+
+        # 2. Brand-new phone with local_only=True skips remote GET completely
+        seen_timeouts.clear()
+        assert live.get_contact_by_phone("+919876599999", local_only=True) is None
+        assert len(seen_timeouts) == 0
+
+    # 3. Valid phone on POST /api/v1/ops/process skips caller fallback completely
+    route_http_calls: list[str] = []
+
+    def no_fallback_handler(request: httpx.Request) -> httpx.Response:
+        route_http_calls.append(str(request.url))
+        return httpx.Response(200, json={"results": []})
+
+    def make_client(db, settings=None):
+        return LiveKippsClient(
+            db,
+            settings=settings or get_settings(),
+            http_client=httpx.Client(transport=httpx.MockTransport(no_fallback_handler)),
+        )
+
+    monkeypatch.setattr("app.api.routes.get_kipps_client", make_client)
+    monkeypatch.setattr("app.graph.workflow._dispatch_deferred_kipps_jobs", lambda *a, **k: None)
+
+    try:
+        with TestClient(main_module.app) as client:
+            resp = client.post(
+                "/api/v1/ops/process",
+                json={
+                    "message_id": "valid-phone-1",
+                    "phone": "+919152792707",
+                    "sender_name": "Chinmay",
+                    "text": "Need 5 ergonomic chairs",
+                },
+            )
+            assert resp.status_code == 200
+            assert route_http_calls == []
+
+            # 4. Placeholder phone resolves from local Postgres Conversation/ContactMirror with 0 HTTP calls
+            resp2 = client.post(
+                "/api/v1/ops/process",
+                json={
+                    "message_id": "local-fb-1",
+                    "phone": "+919876543210",
+                    "sender_name": "Customer",
+                    "text": "Need 5 ergonomic chairs",
+                },
+            )
+            assert resp2.status_code == 200
+            assert resp2.json()["contact"]["phone"] == "+919152792707"
+            assert route_http_calls == []
+    finally:
+        get_settings.cache_clear()
+        engine.dispose()

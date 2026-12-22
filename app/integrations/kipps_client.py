@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
+import time
 from typing import Any, Optional, Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
@@ -165,7 +166,7 @@ class KippsClient(Protocol):
     """Protocol implemented by MockKippsClient and LiveKippsClient."""
 
     def get_contact_by_phone(
-        self, phone: str, fetch_remote: bool = False
+        self, phone: str, fetch_remote: bool = False, local_only: bool = False
     ) -> Optional[KippsContact]: ...
 
     def upsert_contact(
@@ -351,7 +352,7 @@ class MockKippsClient:
         )
 
     def get_contact_by_phone(
-        self, phone: str, fetch_remote: bool = False
+        self, phone: str, fetch_remote: bool = False, local_only: bool = False
     ) -> Optional[KippsContact]:
         norm_phone = normalize_phone(phone)
         row = self.db.get(ContactMirror, norm_phone)
@@ -703,6 +704,11 @@ def _parse_remote_contact(remote: dict[str, Any], fallback_phone: str) -> KippsC
     )
 
 
+_DEFAULT_HTTP_TIMEOUT_SECONDS = 3.0
+_HOT_PATH_FALLBACK_TIMEOUT_SECONDS = 2.0
+_FALLBACK_TOTAL_BUDGET_SECONDS = 2.5
+
+
 class LiveKippsClient:
     """Production Kipps client backed by Kipps v1 REST APIs, Workflow Webhooks, and daily credit caps."""
 
@@ -715,7 +721,9 @@ class LiveKippsClient:
         self.db = db
         self.settings = settings or get_settings()
         self._owns_http_client = http_client is None
-        self.http_client = http_client or httpx.Client(timeout=10.0)
+        self.http_client = http_client or httpx.Client(
+            timeout=_DEFAULT_HTTP_TIMEOUT_SECONDS
+        )
         self._remote_checked_phones: set[str] = set()
         self._remote_phone_formats: dict[str, str] = {}
         self.last_status_error: Optional[str] = None
@@ -735,10 +743,16 @@ class LiveKippsClient:
         }
 
     def _http_get(
-        self, url: str, params: Optional[dict[str, Any]] = None
+        self,
+        url: str,
+        params: Optional[dict[str, Any]] = None,
+        timeout: Optional[float] = None,
     ) -> httpx.Response:
         headers = self._auth_headers()
-        kwargs: dict[str, Any] = {"headers": headers, "timeout": 10.0}
+        eff_timeout = (
+            float(timeout) if timeout is not None else _DEFAULT_HTTP_TIMEOUT_SECONDS
+        )
+        kwargs: dict[str, Any] = {"headers": headers, "timeout": eff_timeout}
         if params is not None:
             kwargs["params"] = params
         if not self._owns_http_client:
@@ -1067,21 +1081,28 @@ class LiveKippsClient:
         return None
 
     def resolve_recent_whatsapp_caller(
-        self, text: Optional[str] = None
+        self,
+        text: Optional[str] = None,
+        timeout: float = _HOT_PATH_FALLBACK_TIMEOUT_SECONDS,
     ) -> Optional[tuple[str, Optional[str]]]:
         """Resolve the real WhatsApp caller (phone, name) via read-only Kipps APIs.
 
-        Primary endpoint: GET /integrations/whatsapp-conversation-by-number/
-        Secondary fallback: GET /api/v1/contacts/contacts/
+        Caps per-call timeout at <= 2.0s and total hot-path budget at <= 2.5s.
+        On a read/connect timeout from the primary endpoint, returns None immediately
+        instead of chaining a second blocking timeout.
         """
         target_text = (text or "").strip().lower()
+        per_call_cap = min(float(timeout), _HOT_PATH_FALLBACK_TIMEOUT_SECONDS)
+        deadline = time.monotonic() + _FALLBACK_TOTAL_BUDGET_SECONDS
 
         # 1. Try WhatsApp conversations endpoint first (matches message text when present)
         conv_url = f"{self.base_url}/integrations/whatsapp-conversation-by-number/"
+        primary_timeout = min(per_call_cap, max(0.1, deadline - time.monotonic()))
         try:
             resp = self._http_get(
                 conv_url,
                 params={"has_user_replied": True, "page": 1, "page_size": 20},
+                timeout=primary_timeout,
             )
             resp.raise_for_status()
             items = _extract_items_list(resp.json())
@@ -1120,15 +1141,35 @@ class LiveKippsClient:
                 candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
                 _, _, best_phone, best_name = candidates[0]
                 return best_phone, best_name
+        except httpx.TimeoutException as exc:
+            logger.warning(
+                "Kipps whatsapp-conversation-by-number fallback timed out (cap=%.1fs): %s",
+                primary_timeout,
+                exc,
+            )
+            return None
         except Exception as exc:
             logger.warning(
                 "Kipps whatsapp-conversation-by-number fallback failed: %s", exc
             )
 
-        # 2. Secondary fallback: most recently updated real WhatsApp contact
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.2:
+            logger.warning(
+                "Skipping Kipps contacts list caller fallback (budget exhausted, remaining=%.2fs)",
+                remaining,
+            )
+            return None
+
+        # 2. Secondary fallback only if primary failed fast (e.g., HTTP 500) within budget
         contacts_url = f"{self.base_url}/api/v1/contacts/contacts/"
+        secondary_timeout = min(per_call_cap, remaining)
         try:
-            resp = self._http_get(contacts_url, params={"page_size": 20})
+            resp = self._http_get(
+                contacts_url,
+                params={"page_size": 20},
+                timeout=secondary_timeout,
+            )
             resp.raise_for_status()
             items = _extract_items_list(resp.json())
             contact_candidates: list[tuple[bool, str, str, Optional[str], str]] = []
@@ -1154,11 +1195,11 @@ class LiveKippsClient:
         return None
 
     def get_contact_by_phone(
-        self, phone: str, fetch_remote: bool = False
+        self, phone: str, fetch_remote: bool = False, local_only: bool = False
     ) -> Optional[KippsContact]:
         norm_phone = normalize_phone(phone)
         local_contact = self._get_local_contact(norm_phone)
-        if local_contact is not None and not fetch_remote:
+        if local_only or (local_contact is not None and not fetch_remote):
             return local_contact
 
         try:
