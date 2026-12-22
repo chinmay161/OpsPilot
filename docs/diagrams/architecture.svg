@@ -1,0 +1,275 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="690" viewBox="0 0 1160 690" role="img" aria-label="OpsPilot End-to-End System Architecture">
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 11.5px; font-weight: 400; fill: #64748b; }
+      .group-label { font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; fill: #475569; }
+      .group-core { fill: #4338ca; }
+      .group-guard { fill: #b45309; }
+      .card-title { font-size: 13px; font-weight: 650; fill: #0f172a; }
+      .card-sub { font-size: 11px; font-weight: 400; fill: #64748b; }
+      .pill-text { font-size: 10px; font-weight: 600; fill: #475569; text-anchor: middle; dominant-baseline: central; }
+      .pill-amber { fill: #b45309; }
+      .legend-text { font-size: 10.5px; font-weight: 500; fill: #475569; }
+    </style>
+
+    <pattern id="dot-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#e2e8f0" opacity="0.65" />
+    </pattern>
+
+    <filter id="card-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0f172a" flood-opacity="0.05" />
+    </filter>
+
+    <marker id="arrow-sync" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#334155" />
+    </marker>
+    <marker id="arrow-async" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b" />
+    </marker>
+    <marker id="arrow-guard" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706" />
+    </marker>
+  </defs>
+
+  
+  <rect x="1" y="1" width="1158" height="688" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+  <rect x="16" y="72" width="1128" height="602" rx="12" fill="url(#dot-grid)" />
+
+  
+  <text x="32" y="34" class="font title">OpsPilot — End-to-End Architecture</text>
+  <text x="32" y="53" class="font subtitle">Layered topology separating messaging channels, deterministic LangGraph orchestration, persistence, and owner ops</text>
+
+  
+  <g transform="translate(772, 24)">
+    <line x1="0" y1="12" x2="26" y2="12" stroke="#334155" stroke-width="2" marker-end="url(#arrow-sync)" />
+    <text x="34" y="16" class="font legend-text">Sync turn / core</text>
+
+    <line x1="138" y1="12" x2="164" y2="12" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-async)" />
+    <text x="172" y="16" class="font legend-text">Async sync / event</text>
+
+    <rect x="284" y="5" width="14" height="14" rx="4" fill="#fffbeb" stroke="#d97706" stroke-width="1.5" />
+    <text x="306" y="16" class="font legend-text">Guardrail</text>
+  </g>
+
+  
+  
+  
+
+  
+  <rect x="32" y="84" width="276" height="578" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25" />
+  <text x="48" y="106" class="font group-label">WhatsApp &amp; Kipps.AI Layer</text>
+
+  
+  <rect x="388" y="84" width="384" height="96" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25" />
+  <text x="404" y="103" class="font group-label">Owner Operations</text>
+
+  
+  <rect x="388" y="210" width="384" height="306" rx="12" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1.5" />
+  <text x="404" y="230" class="font group-label group-core">OpsPilot Backend (Render)</text>
+
+  
+  <rect x="388" y="548" width="384" height="114" rx="12" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.5" />
+  <text x="404" y="568" class="font group-label group-guard">Deterministic Guardrails</text>
+
+  
+  <rect x="852" y="210" width="276" height="452" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25" />
+  <text x="868" y="232" class="font group-label">Persistence &amp; Documents</text>
+
+  
+  
+  
+
+  
+  <path d="M 122 190 L 122 233" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrow-sync)" />
+  <path d="M 230 236 L 230 193" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrow-sync)" />
+
+  
+  <path d="M 64 428 L 46 428 L 46 154 L 61 154" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-async)" />
+
+  
+  <path d="M 288 262 L 405 262" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrow-sync)" />
+
+  
+  <path d="M 408 286 L 324 286 L 324 414 L 291 414" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-async)" />
+
+  
+  <path d="M 408 360 L 348 360 L 348 442 L 291 442" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-async)" />
+
+  
+  <path d="M 408 384 L 372 384 L 372 582 L 291 582" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-async)" />
+
+  
+  <path d="M 668 168 L 668 237" fill="none" stroke="#334155" stroke-width="1.75" marker-end="url(#arrow-sync)" />
+
+  
+  <path d="M 580 298 L 580 329" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrow-sync)" />
+
+  
+  <path d="M 543 398 L 543 431" fill="none" stroke="#334155" stroke-width="1.75" marker-end="url(#arrow-sync)" />
+  
+  <path d="M 634 496 L 634 575" fill="none" stroke="#334155" stroke-width="1.75" marker-end="url(#arrow-sync)" />
+  <path d="M 724 578 L 724 401" fill="none" stroke="#d97706" stroke-width="1.75" marker-end="url(#arrow-guard)" />
+
+  
+  <path d="M 752 344 L 812 344 L 812 297 L 871 297" fill="none" stroke="#334155" stroke-width="1.75" marker-end="url(#arrow-sync)" />
+  <path d="M 752 366 L 828 366 L 828 430 L 871 430" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-async)" />
+  <path d="M 752 388 L 794 388 L 794 564 L 871 564" fill="none" stroke="#334155" stroke-width="1.75" marker-end="url(#arrow-sync)" />
+
+  
+  <path d="M 1086 254 L 1086 140 L 755 140" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-async)" />
+
+  
+  
+  
+
+  
+  <rect x="92" y="203" width="60" height="18" rx="4" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
+  <text x="122" y="212" class="font pill-text">Live msg</text>
+
+  <rect x="193" y="203" width="74" height="18" rx="4" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
+  <text x="230" y="212" class="font pill-text">Reply + PDF</text>
+
+  
+  <g transform="rotate(-90 46 291)">
+    <rect x="-1" y="282" width="94" height="18" rx="4" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
+    <text x="46" y="291" class="font pill-text">Templates C1 / C2</text>
+  </g>
+
+  
+  <rect x="297" y="253" width="98" height="18" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="346" y="262" class="font pill-text">opspilot_process</text>
+
+  <rect x="311" y="333" width="26" height="18" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="324" y="342" class="font pill-text">C1</text>
+
+  <rect x="335" y="397" width="26" height="18" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="348" y="406" class="font pill-text">C2</text>
+
+  <rect x="348" y="505" width="48" height="18" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="372" y="514" class="font pill-text">1x sync</text>
+
+  
+  <rect x="592" y="186" width="152" height="18" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="668" y="195" class="font pill-text">Approve · Counter · WON</text>
+
+  <rect x="506" y="406" width="74" height="18" rx="4" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1" />
+  <text x="543" y="415" class="font pill-text">NLU &amp; reply</text>
+
+  <rect x="588" y="523" width="92" height="18" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="634" y="532" class="font pill-text">Validated JSON</text>
+
+  <rect x="694" y="456" width="60" height="18" rx="4" fill="#fffbeb" stroke="#fcd34d" stroke-width="1" />
+  <text x="724" y="465" class="font pill-text pill-amber">Enforced</text>
+
+  
+  <rect x="792" y="311" width="40" height="18" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="812" y="320" class="font pill-text">State</text>
+
+  <rect x="809" y="395" width="38" height="18" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="828" y="404" class="font pill-text">SKUs</text>
+
+  <rect x="772" y="497" width="44" height="18" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="794" y="506" class="font pill-text">Quote</text>
+
+  
+  <rect x="870" y="131" width="104" height="18" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+  <text x="922" y="140" class="font pill-text">Metrics &amp; traces</text>
+
+  
+  
+  
+
+  
+  <g filter="url(#card-shadow)">
+    <rect x="64" y="118" width="224" height="72" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="80" cy="144" r="4" fill="#10b981" />
+    <text x="92" y="148" class="font card-title">WhatsApp Buyer</text>
+    <text x="80" y="168" class="font card-sub">EN · HI · Hinglish · MR · Roman MR</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="64" y="236" width="224" height="72" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="80" cy="262" r="4" fill="#10b981" />
+    <text x="92" y="266" class="font card-title">Kipps.AI Agent</text>
+    <text x="80" y="286" class="font card-sub">Custom fn call · Verbatim send</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="64" y="392" width="224" height="72" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="80" cy="418" r="4" fill="#10b981" />
+    <text x="92" y="422" class="font card-title">Kipps Campaigns</text>
+    <text x="80" y="442" class="font card-sub">Meta templates C1 (approval) &amp; C2</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="64" y="546" width="224" height="72" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="80" cy="572" r="4" fill="#10b981" />
+    <text x="92" y="576" class="font card-title">Kipps Contacts CRM</text>
+    <text x="80" y="596" class="font card-sub">REST contact stage &amp; tag sync</text>
+  </g>
+
+  
+  <g filter="url(#card-shadow)">
+    <rect x="408" y="112" width="344" height="56" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="424" cy="133" r="4" fill="#7c3aed" />
+    <text x="436" y="137" class="font card-title">Owner Dashboard</text>
+    <text x="424" y="155" class="font card-sub">Kanban · Counter-Offer · Follow-Ups · Live Metrics</text>
+  </g>
+
+  
+  <g filter="url(#card-shadow)">
+    <rect x="408" y="240" width="344" height="58" rx="8" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.25" />
+    <rect x="408" y="240" width="4" height="58" rx="2" fill="#4f46e5" />
+    <text x="426" y="264" class="font card-title">FastAPI Gateway</text>
+    <text x="426" y="283" class="font card-sub">POST /api/v1/ops/process · /webhooks/kipps</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="408" y="332" width="344" height="66" rx="8" fill="#ffffff" stroke="#4f46e5" stroke-width="1.75" />
+    <rect x="408" y="332" width="5" height="66" rx="2" fill="#4f46e5" />
+    <text x="427" y="359" class="font card-title">LangGraph StateGraph</text>
+    <text x="427" y="379" class="font card-sub">Per-phone lock · Idempotency · 9-step strict DAG</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="408" y="434" width="270" height="62" rx="8" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.25" />
+    <rect x="408" y="434" width="4" height="62" rx="2" fill="#6366f1" />
+    <text x="426" y="460" class="font card-title">LiteLLM Multi-Key Pool</text>
+    <text x="426" y="479" class="font card-sub">Gemini · OpenAI · Groq fallback</text>
+  </g>
+
+  
+  <g filter="url(#card-shadow)">
+    <rect x="408" y="578" width="344" height="68" rx="8" fill="#ffffff" stroke="#d97706" stroke-width="1.75" />
+    <rect x="408" y="578" width="5" height="68" rx="2" fill="#d97706" />
+    <text x="427" y="606" class="font card-title">Policy &amp; Guardrails Engine</text>
+    <text x="427" y="626" class="font card-sub">10% Cap · Anti-Injection · Price Lock · WON Gate</text>
+  </g>
+
+  
+  <g filter="url(#card-shadow)">
+    <rect x="874" y="254" width="232" height="86" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="890" cy="282" r="4" fill="#0d9488" />
+    <text x="902" y="286" class="font card-title">Neon Postgres</text>
+    <text x="890" y="306" class="font card-sub">Conversations · Quotes</text>
+    <text x="890" y="322" class="font card-sub">FollowUps · Outbox</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="874" y="388" width="232" height="84" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="890" cy="416" r="4" fill="#0d9488" />
+    <text x="902" y="420" class="font card-title">Google Sheet CSV</text>
+    <text x="890" y="440" class="font card-sub">Live SKU &amp; stock catalogue</text>
+    <text x="890" y="456" class="font card-sub">60s TTL · JSON fallback</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="874" y="522" width="232" height="84" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="890" cy="550" r="4" fill="#0d9488" />
+    <text x="902" y="554" class="font card-title">Signed GST PDF Engine</text>
+    <text x="890" y="574" class="font card-sub">fpdf2 quotation generator</text>
+    <text x="890" y="590" class="font card-sub">HMAC-signed URL token</text>
+  </g>
+</svg>

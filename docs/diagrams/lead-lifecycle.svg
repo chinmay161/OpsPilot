@@ -1,0 +1,271 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="676" viewBox="0 0 1160 676" role="img" aria-label="OpsPilot Lead Lifecycle, Counter-Offer and Silent-Buyer Recovery Flow">
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 11.5px; font-weight: 400; fill: #64748b; }
+      .group-label { font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; fill: #475569; }
+      .card-title { font-size: 13px; font-weight: 650; fill: #0f172a; }
+      .card-sub { font-size: 11px; font-weight: 400; fill: #64748b; }
+      .note-title { font-size: 11px; font-weight: 650; fill: #475569; }
+      .note-sub { font-size: 10.5px; font-weight: 400; fill: #64748b; }
+      .pill-text { font-size: 10px; font-weight: 600; fill: #475569; text-anchor: middle; dominant-baseline: central; }
+      .pill-green { fill: #047857; }
+      .pill-red { fill: #b91c1c; }
+      .legend-text { font-size: 10.5px; font-weight: 500; fill: #475569; }
+    </style>
+
+    <pattern id="dot-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#e2e8f0" opacity="0.65" />
+    </pattern>
+
+    <filter id="card-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0f172a" flood-opacity="0.05" />
+    </filter>
+
+    <marker id="arrow-sync" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#334155" />
+    </marker>
+    <marker id="arrow-alt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b" />
+    </marker>
+    <marker id="arrow-won" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669" />
+    </marker>
+    <marker id="arrow-lost" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#dc2626" />
+    </marker>
+  </defs>
+
+  
+  <rect x="1" y="1" width="1158" height="674" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+  <rect x="16" y="72" width="1128" height="588" rx="12" fill="url(#dot-grid)" />
+
+  
+  <text x="32" y="34" class="font title">OpsPilot — Lead Lifecycle, Counter-Offer &amp; Silent-Buyer Recovery</text>
+  <text x="32" y="53" class="font subtitle">Qualification spine splitting into active owner-controlled negotiation and event-driven silent-buyer follow-ups</text>
+
+  
+  <g transform="translate(744, 24)">
+    <rect x="0" y="5" width="14" height="14" rx="4" fill="#ecfdf5" stroke="#059669" stroke-width="1.5" />
+    <text x="22" y="16" class="font legend-text">Won / Recovered</text>
+
+    <rect x="136" y="5" width="14" height="14" rx="4" fill="#fffbeb" stroke="#d97706" stroke-width="1.5" />
+    <text x="158" y="16" class="font legend-text">Pending / Nudge</text>
+
+    <rect x="270" y="5" width="14" height="14" rx="4" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5" />
+    <text x="292" y="16" class="font legend-text">Lost / Exhausted</text>
+  </g>
+
+  
+  
+  
+
+  
+  <rect x="32" y="84" width="232" height="562" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25" />
+  <text x="48" y="106" class="font group-label">1 · Qualification Spine</text>
+
+  
+  <rect x="334" y="84" width="794" height="298" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25" />
+  <text x="350" y="106" class="font group-label">2 · Active Negotiation &amp; Deal Closure</text>
+
+  
+  <rect x="334" y="408" width="794" height="238" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.25" />
+  <text x="350" y="428" class="font group-label">3 · Event-Driven Silent-Buyer Recovery</text>
+
+  
+  
+  
+
+  
+  <path d="M 148 192 L 148 273" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrow-sync)" />
+  <path d="M 148 338 L 148 423" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrow-sync)" />
+
+  
+  <path d="M 248 446 L 296 446 L 296 212 L 349 212" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrow-sync)" />
+
+  
+  <path d="M 248 477 L 349 477" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-alt)" />
+
+  
+  <path d="M 542 196 L 564 196 L 564 148 L 629 148" fill="none" stroke="#334155" stroke-width="1.75" marker-end="url(#arrow-sync)" />
+  <path d="M 542 228 L 629 228" fill="none" stroke="#334155" stroke-width="1.75" marker-end="url(#arrow-sync)" />
+  <path d="M 447 248 L 447 328 L 917 328" fill="none" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-lost)" />
+
+  
+  <path d="M 826 148 L 844 148 L 844 188" fill="none" stroke="#059669" stroke-width="2" />
+  <path d="M 826 228 L 844 228 L 844 188" fill="none" stroke="#059669" stroke-width="2" />
+  <path d="M 844 188 L 917 188" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-won)" />
+
+  
+  <path d="M 526 477 L 593 477" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-alt)" />
+  <path d="M 808 477 L 875 477" fill="none" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-lost)" />
+  <path d="M 702 512 L 702 561" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-won)" />
+  <path d="M 993 512 L 993 561" fill="none" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-lost)" />
+
+  
+  
+  
+
+  
+  <rect x="92" y="224" width="112" height="18" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" />
+  <text x="148" y="233" class="font pill-text">Score ≥ 50 or SKU</text>
+
+  <rect x="96" y="372" width="104" height="18" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" />
+  <text x="148" y="381" class="font pill-text">1-SKU GST Quote</text>
+
+  
+  <g transform="rotate(-90 296 329)">
+    <rect x="224" y="320" width="144" height="18" rx="4" fill="#ffffff" stroke="#cbd5e1" stroke-width="1" />
+    <text x="296" y="329" class="font pill-text">&gt;10% · Accept · Pay claim</text>
+  </g>
+
+  
+  <rect x="268" y="468" width="58" height="18" rx="4" fill="#ffffff" stroke="#cbd5e1" stroke-width="1" />
+  <text x="297" y="477" class="font pill-text">Webhook</text>
+
+  
+  <rect x="572" y="139" width="52" height="18" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" />
+  <text x="598" y="148" class="font pill-text">Approve</text>
+
+  <rect x="556" y="219" width="60" height="18" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" />
+  <text x="586" y="228" class="font pill-text">COUNTER</text>
+
+  <rect x="850" y="179" width="60" height="18" rx="4" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1" />
+  <text x="880" y="188" class="font pill-text pill-green">Pay + UTR</text>
+
+  <rect x="634" y="319" width="96" height="18" rx="4" fill="#fef2f2" stroke="#fca5a5" stroke-width="1" />
+  <text x="682" y="328" class="font pill-text pill-red">Owner Mark Lost</text>
+
+  
+  <rect x="535" y="468" width="52" height="18" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" />
+  <text x="561" y="477" class="font pill-text">No reply</text>
+
+  <rect x="812" y="468" width="58" height="18" rx="4" fill="#fef2f2" stroke="#fca5a5" stroke-width="1" />
+  <text x="841" y="477" class="font pill-text pill-red">Still silent</text>
+
+  <rect x="673" y="528" width="58" height="18" rx="4" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1" />
+  <text x="702" y="537" class="font pill-text pill-green">REPLIED</text>
+
+  <rect x="953" y="528" width="80" height="18" rx="4" fill="#fef2f2" stroke="#fca5a5" stroke-width="1" />
+  <text x="993" y="537" class="font pill-text pill-red">Persist &amp; sync</text>
+
+  
+  
+  
+
+  
+  <g filter="url(#card-shadow)">
+    <rect x="48" y="130" width="200" height="62" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="64" cy="156" r="4" fill="#4f46e5" />
+    <text x="76" y="160" class="font card-title">NEW_LEAD</text>
+    <text x="64" y="178" class="font card-sub">Inbound WhatsApp enquiry</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="48" y="276" width="200" height="62" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="64" cy="302" r="4" fill="#4f46e5" />
+    <text x="76" y="306" class="font card-title">QUALIFIED</text>
+    <text x="64" y="324" class="font card-sub">Intent &amp; SKU captured</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="48" y="426" width="200" height="72" rx="8" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.75" />
+    <rect x="48" y="426" width="5" height="72" rx="2" fill="#4f46e5" />
+    <text x="66" y="454" class="font card-title">QUOTATION_SENT</text>
+    <text x="66" y="473" class="font card-sub">Status: ISSUED</text>
+    <text x="66" y="488" class="font card-sub">Signed HMAC GST PDF</text>
+  </g>
+
+  
+  <g>
+    <rect x="352" y="118" width="190" height="44" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3 3" />
+    <text x="366" y="136" class="font note-title">Owner Controls</text>
+    <text x="366" y="152" class="font note-sub">Dashboard or OWNER_PHONE</text>
+  </g>
+
+  
+  <g filter="url(#card-shadow)">
+    <rect x="352" y="176" width="190" height="72" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.75" />
+    <rect x="352" y="176" width="5" height="72" rx="2" fill="#d97706" />
+    <text x="370" y="203" class="font card-title">NEGOTIATION</text>
+    <text x="370" y="222" class="font card-sub">PENDING_APPROVAL</text>
+    <text x="370" y="237" class="font card-sub">or ACCEPTED</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="632" y="118" width="194" height="60" rx="8" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.25" />
+    <rect x="632" y="118" width="4" height="60" rx="2" fill="#4f46e5" />
+    <text x="648" y="143" class="font card-title">Owner Approve</text>
+    <text x="648" y="162" class="font card-sub">ISSUED + Campaign 1 PDF</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="632" y="198" width="194" height="60" rx="8" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.25" />
+    <rect x="632" y="198" width="4" height="60" rx="2" fill="#4f46e5" />
+    <text x="648" y="223" class="font card-title">Owner Counter-Offer</text>
+    <text x="648" y="242" class="font card-sub">counter_discount_pct → C1</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="920" y="152" width="188" height="72" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.75" />
+    <rect x="920" y="152" width="5" height="72" rx="2" fill="#059669" />
+    <text x="938" y="179" class="font card-title">WON + PAID</text>
+    <text x="938" y="198" class="font card-sub">payment_verified = True</text>
+    <text x="938" y="213" class="font card-sub">UTR reference verified</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="920" y="298" width="188" height="60" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5" />
+    <rect x="920" y="298" width="4" height="60" rx="2" fill="#dc2626" />
+    <text x="938" y="323" class="font card-title">LOST</text>
+    <text x="938" y="342" class="font card-sub">Pending quotes REJECTED</text>
+  </g>
+
+  
+  <g filter="url(#card-shadow)">
+    <rect x="352" y="442" width="174" height="70" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="368" cy="466" r="4" fill="#0d9488" />
+    <text x="380" y="470" class="font card-title">Delivery Events</text>
+    <text x="368" y="488" class="font card-sub">DELIVERED / READ</text>
+    <text x="368" y="503" class="font card-sub">Kipps webhook / poll</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="596" y="442" width="212" height="70" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.5" />
+    <rect x="596" y="442" width="4" height="70" rx="2" fill="#d97706" />
+    <text x="612" y="466" class="font card-title">+4h Silent-Buyer Nudge</text>
+    <text x="612" y="485" class="font card-sub">opspilot_silent_buyer_nudge</text>
+    <text x="612" y="501" class="font card-sub">Armed on DELIVERED / READ</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="878" y="442" width="230" height="70" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25" />
+    <circle cx="894" cy="466" r="4" fill="#dc2626" />
+    <text x="906" y="470" class="font card-title">4-Step Cadence Exhausted</text>
+    <text x="894" y="488" class="font card-sub">WA → WA → Voice → Owner Alert</text>
+    <text x="894" y="503" class="font card-sub">No reply across all 4 steps</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="596" y="564" width="212" height="62" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.75" />
+    <rect x="596" y="564" width="5" height="62" rx="2" fill="#059669" />
+    <text x="614" y="590" class="font card-title">REPLIED Recovery</text>
+    <text x="614" y="609" class="font card-sub">Cancel queue · Resume deal</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="878" y="564" width="230" height="62" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5" />
+    <rect x="878" y="564" width="4" height="62" rx="2" fill="#dc2626" />
+    <text x="896" y="590" class="font card-title">Auto-LOST</text>
+    <text x="896" y="609" class="font card-sub">Synced directly to Kipps CRM</text>
+  </g>
+
+  
+  <g>
+    <rect x="352" y="564" width="174" height="62" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3 3" />
+    <text x="366" y="586" class="font note-title">Recovery Rule</text>
+    <text x="366" y="603" class="font note-sub">Any REPLIED event cancels</text>
+    <text x="366" y="618" class="font note-sub">pending follow-up queue</text>
+  </g>
+</svg>
