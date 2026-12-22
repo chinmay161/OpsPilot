@@ -13,22 +13,26 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from app.core.config import get_settings, load_business_config
+from app.core.config import Settings, get_settings, load_business_config
 from app.db.models import ContactMirror, Conversation, FollowUp, KippsOutbox, Quotation
 import app.db.session as db_session_module
 from app.db.session import get_engine, init_db
+from app.graph.workflow import run_opspilot_turn
 from app.integrations.kipps_client import LiveKippsClient, MockKippsClient
 import app.main as main_module
 from app.models.schemas import (
     FollowUpChannel,
     FollowUpStatus,
+    InboundMessageEvent,
+    Intent,
     KippsContact,
     LeadStage,
+    QualificationResult,
 )
 from app.services.business_actions import BusinessActionsService
 from app.services.dashboard_service import resolve_escalation
 from app.services.followup_service import FollowUpService
-from app.services.llm_client import extract_discount_pct_from_text
+from app.services.llm_client import LLMClient, extract_discount_pct_from_text
 
 
 @pytest.fixture
@@ -656,3 +660,106 @@ def test_gap14_and_gap15_supersede_prior_issued_and_bulk_floor(api_app) -> None:
         q2_row = db.get(Quotation, q2["quote_id"])
         assert q1_row is not None and q1_row.status == "SUPERSEDED"
         assert q2_row is not None and q2_row.status == "ISSUED"
+
+
+# ---------------------------------------------------------------------------
+# Qty + Price/Cost Enquiry -> Deterministic Quotation Promotion
+# ---------------------------------------------------------------------------
+
+
+def test_qty_plus_price_hinglish_enquiry_promotes_to_real_quotation(
+    api_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _client, SessionLocal = api_app
+    with SessionLocal() as db:
+        llm = LLMClient(settings=Settings(DATABASE_URL="sqlite:///:memory:", LLM_MODE="mock"))
+        seen_sys_prompts: list[str] = []
+
+        # Force LLM to return PRODUCT_ENQUIRY (reproducing the live screenshot miss)
+        def fake_complete_json(sys_p: str, usr_p: str, response_model):
+            return QualificationResult(
+                language="hi_latn",
+                intent=Intent.PRODUCT_ENQUIRY,
+                extracted_entities={"product": "standing table", "quantity": 15},
+                confidence=0.96,
+                lead_score=55,
+            )
+
+        def fake_complete_text(sys_p: str, usr_p: str) -> str:
+            seen_sys_prompts.append(sys_p)
+            return "Formal quote ready."
+
+        monkeypatch.setattr(llm, "complete_json", fake_complete_json)
+        monkeypatch.setattr(llm, "complete_text", fake_complete_text)
+
+        result = run_opspilot_turn(
+            db=db,
+            event=InboundMessageEvent(
+                message_id="qty-price-hi-1",
+                phone="+919800001020",
+                sender_name="Chinmay",
+                text="mujhe 15 standing table chaiye the, woh stock mai hai kya? aur kitna hoga uska?",
+            ),
+            send_via_kipps=False,
+            llm_client=llm,
+            settings=Settings(
+                DATABASE_URL="sqlite:///:memory:",
+                KIPPS_MODE="mock",
+                LLM_MODE="mock",
+                PUBLIC_BASE_URL="https://opspilot-382q.onrender.com",
+                OPSPILOT_API_KEY="test-sign-key",
+            ),
+        )
+
+        assert result["qualification"]["intent"] == Intent.BULK_PURCHASE.value
+        bar = result["business_action_result"]
+        assert bar["quote_id"].startswith("QT-")
+        assert bar["sku"] == "AFS-DSK-002"
+        assert bar["quantity"] == 15
+        assert bar["pdf_url"].startswith(
+            f"https://opspilot-382q.onrender.com/api/v1/quotations/{bar['quote_id']}/pdf?token="
+        )
+        assert "in_stock" in bar
+        assert "available_stock" in bar
+        assert "backorder_qty" in bar
+        assert db.get(Quotation, bar["quote_id"]) is not None
+        assert seen_sys_prompts
+        assert "NEVER calculate subtotals, discounts, GST, or grand totals" in seen_sys_prompts[0]
+        assert "balanced" in seen_sys_prompts[0]
+
+
+def test_pure_stock_enquiry_without_qty_or_price_stays_inventory_lookup(
+    api_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _client, SessionLocal = api_app
+    with SessionLocal() as db:
+        llm = LLMClient(settings=Settings(DATABASE_URL="sqlite:///:memory:", LLM_MODE="mock"))
+
+        def fake_complete_json(sys_p: str, usr_p: str, response_model):
+            return QualificationResult(
+                language="mr_latn",
+                intent=Intent.PRODUCT_ENQUIRY,
+                extracted_entities={"product": "conference table"},
+                confidence=0.95,
+                lead_score=50,
+            )
+
+        monkeypatch.setattr(llm, "complete_json", fake_complete_json)
+
+        result = run_opspilot_turn(
+            db=db,
+            event=InboundMessageEvent(
+                message_id="stock-only-mr-1",
+                phone="+919800001021",
+                sender_name="Sneha",
+                text="conference table stock madhe aahe ka?",
+            ),
+            send_via_kipps=False,
+            llm_client=llm,
+            settings=Settings(DATABASE_URL="sqlite:///:memory:", KIPPS_MODE="mock", LLM_MODE="mock"),
+        )
+
+        assert result["qualification"]["intent"] == Intent.PRODUCT_ENQUIRY.value
+        assert result["business_action_result"].get("action") == "inventory_lookup"
+        assert "quote_id" not in result["business_action_result"]
+        assert db.scalar(select(Quotation).where(Quotation.phone == "+919800001021")) is None
