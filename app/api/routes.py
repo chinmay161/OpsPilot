@@ -473,6 +473,8 @@ def process_ops_message(
             send_via_kipps=effective_send,
             kipps_client=kipps_client,
             settings=settings,
+            defer_kipps_sync=(settings.KIPPS_MODE == "live"),
+            kipps_client_factory=get_kipps_client,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -503,6 +505,8 @@ def kipps_webhook(
             send_via_kipps=True,
             kipps_client=kipps_client,
             settings=settings,
+            defer_kipps_sync=(settings.KIPPS_MODE == "live"),
+            kipps_client_factory=get_kipps_client,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

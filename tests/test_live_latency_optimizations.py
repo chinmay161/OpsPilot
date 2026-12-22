@@ -1,0 +1,337 @@
+"""Tests for non-blocking live Kipps CRM sync and low-latency LLM reasoning/timeout controls."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+import httpx
+import pytest
+from sqlalchemy.orm import sessionmaker
+
+from app.core.config import Settings
+from app.db.models import ContactMirror, Conversation
+import app.db.session as db_session_module
+from app.db.session import get_engine, init_db
+from app.graph.workflow import _run_deferred_kipps_jobs, run_opspilot_turn
+from app.integrations.kipps_client import LiveKippsClient, MockKippsClient
+from app.models.schemas import InboundMessageEvent, KippsContact, LeadStage, QualificationResult
+from app.services.llm_client import LLMClient
+
+
+def _make_session_factory(tmp_path, name: str):
+    db_file = tmp_path / name
+    engine = get_engine(f"sqlite:///{db_file}")
+    init_db(target_engine=engine)
+    factory = sessionmaker(
+        bind=engine,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    return engine, factory
+
+
+def test_live_crm_update_offloads_kipps_rest_without_blocking(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, TestingSessionLocal = _make_session_factory(tmp_path, "bg_sync.db")
+    monkeypatch.setattr(db_session_module, "SessionLocal", TestingSessionLocal)
+
+    remote_started = threading.Event()
+    allow_remote_finish = threading.Event()
+    remote_done = threading.Event()
+    remote_requests: list[dict[str, Any]] = []
+
+    def slow_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"count": 0, "results": []})
+        remote_started.set()
+        allow_remote_finish.wait(timeout=5.0)
+        remote_requests.append(
+            {
+                "method": request.method,
+                "url": str(request.url),
+                "json": json.loads(request.content.decode("utf-8")),
+            }
+        )
+        remote_done.set()
+        return httpx.Response(201, json={"id": "33333333-3333-3333-3333-333333333333"})
+
+    settings = Settings(
+        DATABASE_URL=f"sqlite:///{tmp_path / 'bg_sync.db'}",
+        KIPPS_MODE="live",
+        LLM_MODE="mock",
+        KIPPS_API_BASE_URL="https://backend.kipps.ai",
+        KIPPS_API_KEY="test-live-key",
+        KIPPS_CRM_SYNC_WEBHOOK_URL="",
+        KIPPS_HANDOFF_WEBHOOK_URL="",
+    )
+
+    def make_client(db, cfg=None):
+        return LiveKippsClient(
+            db,
+            settings=cfg or settings,
+            http_client=httpx.Client(transport=httpx.MockTransport(slow_handler)),
+        )
+
+    db = TestingSessionLocal()
+    try:
+        t0 = time.perf_counter()
+        result = run_opspilot_turn(
+            db=db,
+            event=InboundMessageEvent(
+                message_id="async-crm-1",
+                phone="9876511122",
+                sender_name="Karan",
+                text="Need 10 ergonomic chairs.",
+            ),
+            send_via_kipps=False,
+            kipps_client=make_client(db, settings),
+            llm_client=LLMClient(settings=settings),
+            settings=settings,
+            defer_kipps_sync=True,
+            kipps_client_factory=make_client,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        # Returned before remote Kipps HTTP finished!
+        assert elapsed_ms < 2000.0
+        assert not remote_done.is_set()
+
+        # Local Postgres state is committed synchronously
+        mirror = db.get(ContactMirror, "+919876511122")
+        assert mirror is not None
+        contact = KippsContact.model_validate_json(mirror.data_json)
+        assert contact.stage == LeadStage.QUOTATION_SENT
+        assert contact.custom_fields.get("owner_brief")
+        assert contact.custom_fields.get("next_best_action")
+
+        conv = db.query(Conversation).filter_by(phone="+919876511122").one()
+        assert conv.stage == LeadStage.QUOTATION_SENT.value
+        crm_trace = next(t for t in result["trace"] if t["node"] == "crm_update")
+        assert "remote_sync=queued_async" in crm_trace["detail"]
+
+        # Wait for background worker to start, then release it
+        assert remote_started.wait(timeout=3.0)
+        allow_remote_finish.set()
+        assert remote_done.wait(timeout=3.0)
+        assert len(remote_requests) == 1
+        assert remote_requests[0]["method"] == "POST"
+        assert remote_requests[0]["url"] == "https://backend.kipps.ai/api/v1/contacts/contacts/"
+    finally:
+        allow_remote_finish.set()
+        db.close()
+        engine.dispose()
+
+
+def test_escalated_turn_deduplicates_bg_sync_and_logs_failures(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine, TestingSessionLocal = _make_session_factory(tmp_path, "bg_esc.db")
+    monkeypatch.setattr(db_session_module, "SessionLocal", TestingSessionLocal)
+
+    rest_writes: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"count": 0, "results": []})
+        body = json.loads(request.content.decode("utf-8"))
+        rest_writes.append(body)
+        return httpx.Response(201, json={"id": "44444444-4444-4444-4444-444444444444"})
+
+    settings = Settings(
+        DATABASE_URL=f"sqlite:///{tmp_path / 'bg_esc.db'}",
+        KIPPS_MODE="live",
+        LLM_MODE="mock",
+        KIPPS_API_BASE_URL="https://backend.kipps.ai",
+        KIPPS_API_KEY="test-live-key",
+        KIPPS_DEFAULT_ASSIGNEE_ID="owner-uuid-123",
+        KIPPS_CRM_SYNC_WEBHOOK_URL="",
+        KIPPS_HANDOFF_WEBHOOK_URL="",
+    )
+
+    def make_client(db, cfg=None):
+        return LiveKippsClient(
+            db,
+            settings=cfg or settings,
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+
+    captured_jobs: list[list[dict[str, Any]]] = []
+
+    def capture_dispatch(jobs, cfg, kipps_client_factory=None):
+        captured_jobs.append(list(jobs))
+
+    monkeypatch.setattr("app.graph.workflow._dispatch_deferred_kipps_jobs", capture_dispatch)
+
+    db = TestingSessionLocal()
+    try:
+        result = run_opspilot_turn(
+            db=db,
+            event=InboundMessageEvent(
+                message_id="async-esc-1",
+                phone="9876511133",
+                sender_name="Priya",
+                text="Give me 25% discount on 10 ergonomic chairs",
+            ),
+            send_via_kipps=False,
+            kipps_client=make_client(db, settings),
+            llm_client=LLMClient(settings=settings),
+            settings=settings,
+            defer_kipps_sync=True,
+            kipps_client_factory=make_client,
+        )
+        assert result["escalated"] is True
+        assert len(captured_jobs) == 1
+        assert [j["kind"] for j in captured_jobs[0]] == ["crm_update", "handoff"]
+
+        # Running the deferred jobs collapses crm_update + handoff into 1 remote REST write
+        with caplog.at_level(logging.INFO):
+            _run_deferred_kipps_jobs(captured_jobs[0], settings, make_client)
+        assert len(rest_writes) == 1
+        assert "Needs Human Review" in rest_writes[0]["tags"]
+        assert rest_writes[0]["assignee"] == "owner-uuid-123"
+        assert any("[KippsBG] task=handoff" in r.getMessage() for r in caplog.records)
+
+        # Errors in background sync are logged cleanly (never raised)
+        def failing_factory(bg_db, cfg=None):
+            raise RuntimeError("Kipps unreachable")
+
+        with caplog.at_level(logging.ERROR):
+            _run_deferred_kipps_jobs(captured_jobs[0], settings, failing_factory)
+        assert any("Failed to initialize background Kipps sync session" in r.getMessage() for r in caplog.records)
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_mock_mode_remains_synchronous_even_with_defer_flag(tmp_path) -> None:
+    engine, TestingSessionLocal = _make_session_factory(tmp_path, "mock_sync.db")
+    db = TestingSessionLocal()
+    try:
+        settings = Settings(
+            DATABASE_URL=f"sqlite:///{tmp_path / 'mock_sync.db'}",
+            KIPPS_MODE="mock",
+            LLM_MODE="mock",
+        )
+        result = run_opspilot_turn(
+            db=db,
+            event=InboundMessageEvent(
+                message_id="mock-sync-1",
+                phone="9876511144",
+                sender_name="Vikram",
+                text="Do you have ergonomic chairs in stock?",
+            ),
+            send_via_kipps=False,
+            kipps_client=MockKippsClient(db, settings=settings),
+            llm_client=LLMClient(settings=settings),
+            settings=settings,
+            defer_kipps_sync=True,
+        )
+        crm_trace = next(t for t in result["trace"] if t["node"] == "crm_update")
+        assert "remote_sync=queued_async" not in crm_trace["detail"]
+        assert db.get(ContactMirror, "+919876511144") is not None
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_llm_client_reasoning_effort_low_default_timeout_and_fallback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = Settings(
+        DATABASE_URL="sqlite:///:memory:",
+        LLM_MODE="live",
+        LLM_MODELS="groq/openai/gpt-oss-120b",
+        GROQ_API_KEYS="groq-test-key",
+        LLM_KEY_RETRIES=0,
+    )
+    assert settings.LLM_TIMEOUT_SECONDS == 4.0
+
+    client = LLMClient(settings=settings)
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def ok_completion(model: str, messages: list[dict[str, str]], **kwargs: Any):
+        seen_kwargs.append(dict(kwargs))
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"language": "en", "intent": "PRODUCT_ENQUIRY", "confidence": 0.9, "lead_score": 70}'
+                    )
+                )
+            ]
+        )
+
+    monkeypatch.setattr("litellm.completion", ok_completion)
+
+    with caplog.at_level(logging.INFO):
+        qual = client.complete_json(
+            "Qualify",
+            "Chairs?",
+            QualificationResult,
+            task="analyze_and_qualify",
+            reasoning_effort="low",
+            max_tokens=768,
+        )
+    assert qual.intent.value == "PRODUCT_ENQUIRY"
+    assert seen_kwargs[0]["reasoning_effort"] == "low"
+    assert seen_kwargs[0]["max_tokens"] == 768
+    assert seen_kwargs[0]["timeout"] == 4.0
+    assert any(
+        "[LLM] task=analyze_and_qualify model=groq/openai/gpt-oss-120b attempt=1 elapsed_ms="
+        in r.getMessage()
+        for r in caplog.records
+    )
+
+    # Provider rejecting reasoning_effort falls back cleanly and caches the model
+    class UnsupportedParamsError(Exception):
+        status_code = 400
+
+    fallback_calls: list[dict[str, Any]] = []
+
+    def reject_reasoning(model: str, messages: list[dict[str, str]], **kwargs: Any):
+        fallback_calls.append(dict(kwargs))
+        if "reasoning_effort" in kwargs:
+            raise UnsupportedParamsError("Unsupported parameter: reasoning_effort")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Fallback OK"))]
+        )
+
+    client2 = LLMClient(settings=settings)
+    monkeypatch.setattr("litellm.completion", reject_reasoning)
+
+    out1 = client2.complete_text(
+        "Sys",
+        "Hi",
+        task="compose_reply",
+        reasoning_effort="low",
+        max_tokens=600,
+    )
+    assert out1 == "Fallback OK"
+    assert "reasoning_effort" in fallback_calls[0]
+    assert "reasoning_effort" not in fallback_calls[1]
+
+    # Second call on the same model skips reasoning_effort directly (no wasted round-trip)
+    fallback_calls.clear()
+    out2 = client2.complete_text(
+        "Sys",
+        "Hi again",
+        task="compose_reply",
+        reasoning_effort="low",
+        max_tokens=600,
+    )
+    assert out2 == "Fallback OK"
+    assert len(fallback_calls) == 1
+    assert "reasoning_effort" not in fallback_calls[0]

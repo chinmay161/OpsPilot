@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -10,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from uuid import uuid4
 
 import httpx
@@ -27,6 +28,7 @@ from app.core.config import (
     load_business_config,
 )
 from app.db.models import ContactMirror, Conversation, ProcessedMessage, Quotation
+import app.db.session as db_session_module
 from app.db.session import normalize_phone
 from app.graph.state import OpsPilotState
 from app.integrations.kipps_client import (
@@ -532,17 +534,115 @@ def _build_conversation_summary(state: OpsPilotState) -> ConversationSummary:
     )
 
 
+def _call_llm_with_options(fn: Callable[..., Any], *args: Any, **options: Any) -> Any:
+    """Invoke an LLMClient method passing latency/reasoning options only if its signature accepts them."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args)
+    params = sig.parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **options)
+    accepted = {k: v for k, v in options.items() if k in params}
+    return fn(*args, **accepted)
+
+
+def _run_deferred_kipps_jobs(
+    jobs: list[dict[str, Any]],
+    settings: Settings,
+    kipps_client_factory: Optional[Callable[[Session, Settings], KippsClient]] = None,
+) -> None:
+    """Execute deferred live Kipps REST/handoff sync jobs on a fresh DB session."""
+    if not jobs:
+        return
+
+    # If a handoff job is queued in the same turn, skip the separate crm_update job
+    # so escalated turns still perform only 1 remote contact REST sync (with assignee).
+    has_handoff = any(job.get("kind") == "handoff" for job in jobs)
+    effective_jobs = [
+        job
+        for job in jobs
+        if not (has_handoff and job.get("kind") == "crm_update")
+    ]
+
+    bg_db = db_session_module.SessionLocal()
+    try:
+        client = (
+            kipps_client_factory(bg_db, settings)
+            if kipps_client_factory is not None
+            else get_kipps_client(bg_db, settings=settings)
+        )
+        for job in effective_jobs:
+            kind = str(job.get("kind") or "unknown")
+            phone = str(job.get("phone") or "")
+            t0 = time.perf_counter()
+            try:
+                if kind == "crm_update":
+                    client.update_stage_and_tags(
+                        phone=phone,
+                        stage=LeadStage(str(job["stage"])),
+                        add_tags=list(job.get("tags") or []),
+                        custom_fields=dict(job.get("custom_fields") or {}),
+                        sync_remote=True,
+                    )
+                elif kind == "handoff":
+                    summary_obj = ConversationSummary.model_validate(job["summary"])
+                    client.handoff_to_human(phone, summary_obj, sync_remote=True)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                logger.info(
+                    "[KippsBG] task=%s phone=%s elapsed_ms=%.1f status=ok",
+                    kind,
+                    phone,
+                    elapsed_ms,
+                )
+            except Exception:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                logger.exception(
+                    "[KippsBG] task=%s phone=%s elapsed_ms=%.1f status=error",
+                    kind,
+                    phone,
+                    elapsed_ms,
+                )
+    except Exception:
+        logger.exception("[KippsBG] Failed to initialize background Kipps sync session")
+    finally:
+        try:
+            bg_db.close()
+        except Exception:
+            pass
+
+
+def _dispatch_deferred_kipps_jobs(
+    jobs: list[dict[str, Any]],
+    settings: Settings,
+    kipps_client_factory: Optional[Callable[[Session, Settings], KippsClient]] = None,
+) -> threading.Thread:
+    """Spawn a daemon thread to execute deferred live Kipps sync jobs non-blockingly."""
+    thread = threading.Thread(
+        target=_run_deferred_kipps_jobs,
+        args=(list(jobs), settings, kipps_client_factory),
+        name="kipps-bg-sync",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 def build_opspilot_graph(
     db: Optional[Session],
     kipps_client: Optional[KippsClient] = None,
     llm_client: Optional[LLMClient] = None,
     business_config: Optional[BusinessConfig] = None,
     settings: Optional[Settings] = None,
+    defer_kipps_sync: bool = False,
+    deferred_jobs: Optional[list[dict[str, Any]]] = None,
 ):
     """Build and compile the OpsPilot LangGraph StateGraph."""
     cfg_settings = settings or get_settings()
     biz_cfg = get_active_business_config(settings=cfg_settings, business_config=business_config)
     llm = llm_client or LLMClient(settings=cfg_settings)
+    should_defer_remote = bool(defer_kipps_sync and cfg_settings.KIPPS_MODE == "live")
+    pending_jobs = deferred_jobs if deferred_jobs is not None else []
 
     def _get_kipps() -> KippsClient:
         if kipps_client is not None:
@@ -709,7 +809,15 @@ def build_opspilot_graph(
             + msg_text
         )
 
-        qual = llm.complete_json(system_prompt, user_prompt, QualificationResult)
+        qual = _call_llm_with_options(
+            llm.complete_json,
+            system_prompt,
+            user_prompt,
+            QualificationResult,
+            task="analyze_and_qualify",
+            reasoning_effort="low",
+            max_tokens=768,
+        )
 
         # Deterministic post-LLM guardrails
         clamped_confidence = max(0.0, min(1.0, float(qual.confidence)))
@@ -1415,7 +1523,19 @@ def build_opspilot_graph(
                 stage=LeadStage(target_stage),
                 add_tags=tags,
                 custom_fields=custom_fields,
+                sync_remote=not should_defer_remote,
             )
+            if should_defer_remote:
+                pending_jobs.append(
+                    {
+                        "kind": "crm_update",
+                        "phone": norm_phone,
+                        "stage": target_stage,
+                        "tags": list(tags),
+                        "custom_fields": dict(custom_fields),
+                    }
+                )
+                trace_detail = f"{trace_detail}; remote_sync=queued_async"
         except (httpx.HTTPError, ValueError, CreditLimitExceededError) as exc:
             logger.warning("Kipps CRM sync warning in crm_update for %s: %s", norm_phone, exc)
             trace_status = "warning"
@@ -1466,7 +1586,20 @@ def build_opspilot_graph(
             f"cancelled {cancelled} follow-ups"
         )
         try:
-            kipps.handoff_to_human(norm_phone, summary_obj)
+            kipps.handoff_to_human(
+                norm_phone,
+                summary_obj,
+                sync_remote=not should_defer_remote,
+            )
+            if should_defer_remote:
+                pending_jobs.append(
+                    {
+                        "kind": "handoff",
+                        "phone": norm_phone,
+                        "summary": summary_obj.model_dump(mode="json"),
+                    }
+                )
+                trace_detail = f"{trace_detail}; remote_sync=queued_async"
         except (httpx.HTTPError, ValueError, CreditLimitExceededError) as exc:
             logger.warning(
                 "Kipps handoff sync warning in handle_escalation for %s: %s",
@@ -1662,7 +1795,14 @@ def build_opspilot_graph(
             f"Business action result JSON:\n{json.dumps(_to_json_safe(action_res), ensure_ascii=False)}"
         )
 
-        reply_text = llm.complete_text(system_prompt, user_prompt).strip()
+        reply_text = _call_llm_with_options(
+            llm.complete_text,
+            system_prompt,
+            user_prompt,
+            task="compose_reply",
+            reasoning_effort="low",
+            max_tokens=600,
+        ).strip()
         # Normalize Markdown **bold** to WhatsApp single-asterisk *bold*
         reply_text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", reply_text)
         reply_text = _normalize_whatsapp_pdf_links(reply_text, action_res, cfg_settings)
@@ -1837,14 +1977,20 @@ def run_opspilot_turn(
     llm_client: Optional[LLMClient] = None,
     business_config: Optional[BusinessConfig] = None,
     settings: Optional[Settings] = None,
+    defer_kipps_sync: bool = False,
+    kipps_client_factory: Optional[Callable[[Session, Settings], KippsClient]] = None,
 ) -> dict[str, Any]:
     """Execute one full OpsPilot LangGraph turn and return the structured response payload."""
+    cfg_settings = settings or get_settings()
+    deferred_jobs: list[dict[str, Any]] = []
     compiled = build_opspilot_graph(
         db=db,
         kipps_client=kipps_client,
         llm_client=llm_client,
         business_config=business_config,
-        settings=settings,
+        settings=cfg_settings,
+        defer_kipps_sync=defer_kipps_sync,
+        deferred_jobs=deferred_jobs,
     )
     norm_phone = normalize_phone(event.phone)
     initial_state: OpsPilotState = {
@@ -1854,6 +2000,13 @@ def run_opspilot_turn(
     }
     with _get_phone_lock(norm_phone):
         final_state: OpsPilotState = compiled.invoke(initial_state)
+
+    if deferred_jobs and not final_state.get("duplicate_ignored"):
+        _dispatch_deferred_kipps_jobs(
+            deferred_jobs,
+            cfg_settings,
+            kipps_client_factory=kipps_client_factory,
+        )
 
     qualification = final_state.get("qualification") or {}
     return {

@@ -178,6 +178,7 @@ class KippsClient(Protocol):
         stage: LeadStage,
         add_tags: list[str],
         custom_fields: dict[str, Any],
+        sync_remote: bool = True,
     ) -> KippsContact: ...
 
     def send_whatsapp_message(
@@ -193,7 +194,7 @@ class KippsClient(Protocol):
     ) -> dict[str, Any]: ...
 
     def handoff_to_human(
-        self, phone: str, summary: ConversationSummary
+        self, phone: str, summary: ConversationSummary, sync_remote: bool = True
     ) -> dict[str, Any]: ...
 
     def verify_credentials(self) -> dict[str, Any]: ...
@@ -374,6 +375,7 @@ class MockKippsClient:
         stage: LeadStage,
         add_tags: list[str],
         custom_fields: dict[str, Any],
+        sync_remote: bool = True,
     ) -> KippsContact:
         updated = _update_mirror_stage_and_tags(
             self.db, phone, stage, add_tags, custom_fields, "mock_kipps"
@@ -422,7 +424,7 @@ class MockKippsClient:
         return entry
 
     def handoff_to_human(
-        self, phone: str, summary: ConversationSummary
+        self, phone: str, summary: ConversationSummary, sync_remote: bool = True
     ) -> dict[str, Any]:
         norm_phone = normalize_phone(phone)
         entry: dict[str, Any] = {
@@ -1335,11 +1337,15 @@ class LiveKippsClient:
         stage: LeadStage,
         add_tags: list[str],
         custom_fields: dict[str, Any],
+        sync_remote: bool = True,
     ) -> KippsContact:
         updated = _update_mirror_stage_and_tags(
             self.db, phone, stage, add_tags, custom_fields, "kipps"
         )
         self.db.commit()
+
+        if not sync_remote:
+            return updated
 
         updated = self._sync_contact_rest(updated)
         crm_url = (self.settings.KIPPS_CRM_SYNC_WEBHOOK_URL or "").strip()
@@ -1656,7 +1662,7 @@ class LiveKippsClient:
         )
 
     def handoff_to_human(
-        self, phone: str, summary: ConversationSummary
+        self, phone: str, summary: ConversationSummary, sync_remote: bool = True
     ) -> dict[str, Any]:
         norm_phone = normalize_phone(phone)
         local = self._get_local_contact(norm_phone)
@@ -1675,6 +1681,14 @@ class LiveKippsClient:
         self.db.commit()
 
         assignee = (self.settings.KIPPS_DEFAULT_ASSIGNEE_ID or "").strip() or None
+        if not sync_remote:
+            return {
+                "status": "queued",
+                "action": "human_handoff",
+                "contact_id": updated.contact_id,
+                "assignee": assignee,
+            }
+
         synced = self._sync_contact_rest(updated, assignee=assignee)
 
         target_url = (

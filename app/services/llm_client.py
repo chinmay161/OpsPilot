@@ -158,6 +158,33 @@ class _JsonValidationExhaustedError(ValueError):
     """Internal marker indicating JSON schema validation failed after repair retry."""
 
 
+_UNSUPPORTED_PARAM_MARKERS = (
+    "unsupported",
+    "unknown parameter",
+    "unknown argument",
+    "unrecognized",
+    "not supported",
+    "extra_forbidden",
+    "invalid parameter",
+    "unexpected keyword",
+    "additional properties",
+)
+
+
+def _is_unsupported_kwarg_error(exc: Exception, kwarg_name: str) -> bool:
+    """Return True if a provider rejected ``kwarg_name`` as unsupported/unknown."""
+    msg_lower = str(exc).lower()
+    if kwarg_name.lower() not in msg_lower:
+        return False
+    for cls in type(exc).__mro__:
+        if cls.__name__ == "UnsupportedParamsError":
+            return True
+    if any(marker in msg_lower for marker in _UNSUPPORTED_PARAM_MARKERS):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    return status_code == 400 and "param" in msg_lower
+
+
 def _detect_provider(model: str) -> str:
     """Map a LiteLLM model identifier to its provider key-pool name."""
     lower = (model or "").strip().lower()
@@ -260,7 +287,7 @@ class LLMClient:
     ) -> None:
         self.settings = settings or get_settings()
         self.models: list[str] = self.settings.llm_models_list
-        self.timeout_seconds: int = int(self.settings.LLM_TIMEOUT_SECONDS)
+        self.timeout_seconds: float = float(self.settings.LLM_TIMEOUT_SECONDS)
         keys_by_provider = {
             provider: self.settings.get_provider_api_keys(provider)
             for provider in ("gemini", "groq", "openai")
@@ -273,8 +300,106 @@ class LLMClient:
             key=len,
             reverse=True,
         )
+        self._unsupported_lock = threading.Lock()
+        self._models_without_reasoning_effort: set[str] = set()
         self.last_model_used: Optional[str] = None
         self.last_used_route: Optional[tuple[str, str]] = None
+
+    def _build_completion_kwargs(
+        self,
+        model: str,
+        api_key: Optional[str],
+        *,
+        max_tokens: Optional[int] = None,
+        reasoning_effort: Optional[str] = None,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"timeout": self.timeout_seconds}
+        if api_key:
+            kwargs["api_key"] = api_key
+        if max_tokens is not None:
+            kwargs["max_tokens"] = int(max_tokens)
+        if reasoning_effort:
+            with self._unsupported_lock:
+                skip_reasoning = model in self._models_without_reasoning_effort
+            if not skip_reasoning:
+                kwargs["reasoning_effort"] = reasoning_effort
+        return kwargs
+
+    def _invoke_completion(
+        self,
+        *,
+        task: str,
+        model: str,
+        messages: list[dict[str, str]],
+        attempt: int,
+        kwargs: dict[str, Any],
+    ) -> Any:
+        """Invoke ``litellm.completion`` with per-attempt latency logging and safe kwarg fallback."""
+        call_kwargs = dict(kwargs)
+        t0 = time.perf_counter()
+        try:
+            response = litellm.completion(
+                model=model, messages=messages, **call_kwargs
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if "reasoning_effort" in call_kwargs and _is_unsupported_kwarg_error(
+                exc, "reasoning_effort"
+            ):
+                logger.info(
+                    "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f "
+                    "reasoning_effort_unsupported=true; retrying without reasoning_effort",
+                    task,
+                    model,
+                    attempt,
+                    elapsed_ms,
+                )
+                with self._unsupported_lock:
+                    self._models_without_reasoning_effort.add(model)
+                call_kwargs.pop("reasoning_effort", None)
+                t_retry = time.perf_counter()
+                try:
+                    response = litellm.completion(
+                        model=model, messages=messages, **call_kwargs
+                    )
+                except Exception:
+                    retry_ms = (time.perf_counter() - t_retry) * 1000.0
+                    logger.info(
+                        "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=error",
+                        task,
+                        model,
+                        attempt,
+                        retry_ms,
+                    )
+                    raise
+                retry_ms = (time.perf_counter() - t_retry) * 1000.0
+                logger.info(
+                    "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=ok",
+                    task,
+                    model,
+                    attempt,
+                    retry_ms,
+                )
+                return response
+
+            logger.info(
+                "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=error",
+                task,
+                model,
+                attempt,
+                elapsed_ms,
+            )
+            raise
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        logger.info(
+            "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=ok",
+            task,
+            model,
+            attempt,
+            elapsed_ms,
+        )
+        return response
 
     def get_pool_summary(self) -> dict[str, int]:
         """Return key counts per provider (never exposes raw API keys)."""
@@ -669,7 +794,15 @@ class LLMClient:
             f"All configured LLM models failed for {operation_name}: {'; '.join(model_failures)}"
         )
 
-    def complete_text(self, system_prompt: str, user_prompt: str) -> str:
+    def complete_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        task: str = "complete_text",
+        max_tokens: Optional[int] = None,
+        reasoning_effort: Optional[str] = None,
+    ) -> str:
         """Generate a plain-text completion, failing over across keys and configured models."""
         if self.settings.LLM_MODE == "mock":
             self.last_model_used = "mock"
@@ -682,19 +815,32 @@ class LLMClient:
         ]
 
         def _run(model: str, api_key: Optional[str], _key_label: str) -> str:
-            kwargs: dict[str, Any] = {"timeout": self.timeout_seconds}
-            if api_key:
-                kwargs["api_key"] = api_key
-            response = litellm.completion(model=model, messages=messages, **kwargs)
+            kwargs = self._build_completion_kwargs(
+                model,
+                api_key,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
+            response = self._invoke_completion(
+                task=task,
+                model=model,
+                messages=messages,
+                attempt=1,
+                kwargs=kwargs,
+            )
             return self._extract_content(response)
 
-        return self._call_with_failover("complete_text", _run)
+        return self._call_with_failover(task, _run)
 
     def complete_json(
         self,
         system_prompt: str,
         user_prompt: str,
         response_model: Type[T],
+        *,
+        task: str = "complete_json",
+        max_tokens: Optional[int] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> T:
         """Generate structured JSON validated against ``response_model`` with failover."""
         if self.settings.LLM_MODE == "mock":
@@ -710,17 +856,24 @@ class LLMClient:
         ).strip()
 
         def _run(model: str, api_key: Optional[str], key_label: str) -> T:
-            kwargs: dict[str, Any] = {"timeout": self.timeout_seconds}
-            if api_key:
-                kwargs["api_key"] = api_key
+            kwargs = self._build_completion_kwargs(
+                model,
+                api_key,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
             attempt_messages: list[dict[str, str]] = [
                 {"role": "system", "content": augmented_system},
                 {"role": "user", "content": user_prompt},
             ]
 
             for attempt in range(2):
-                response = litellm.completion(
-                    model=model, messages=attempt_messages, **kwargs
+                response = self._invoke_completion(
+                    task=task,
+                    model=model,
+                    messages=attempt_messages,
+                    attempt=attempt + 1,
+                    kwargs=kwargs,
                 )
                 raw_content = ""
                 try:
@@ -756,7 +909,7 @@ class LLMClient:
 
             raise _JsonValidationExhaustedError("Exceeded JSON validation retries")
 
-        return self._call_with_failover("complete_json", _run)
+        return self._call_with_failover(task, _run)
 
     def _build_mock_model(self, user_prompt: str, response_model: Type[T]) -> T:
         """Return a deterministic valid instance of ``response_model`` without network calls."""
