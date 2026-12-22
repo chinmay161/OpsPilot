@@ -287,6 +287,8 @@ def test_llm_client_reasoning_effort_low_default_timeout_and_fallback(
         )
     assert qual.intent.value == "PRODUCT_ENQUIRY"
     assert seen_kwargs[0]["reasoning_effort"] == "low"
+    assert seen_kwargs[0]["allowed_openai_params"] == ["reasoning_effort"]
+    assert seen_kwargs[0]["response_format"] == {"type": "json_object"}
     assert seen_kwargs[0]["max_tokens"] == 768
     assert seen_kwargs[0]["timeout"] == 4.0
     assert any(
@@ -294,6 +296,39 @@ def test_llm_client_reasoning_effort_low_default_timeout_and_fallback(
         in r.getMessage()
         for r in caplog.records
     )
+
+    # 404 NotFoundError skips remaining keys on that dead model immediately and cools it down
+    class NotFoundError(Exception):
+        status_code = 404
+
+    now = [1000.0]
+    nf_calls: list[str] = []
+
+    def dead_model_then_groq(model: str, messages: list[dict[str, str]], **kwargs: Any):
+        nf_calls.append(model)
+        if model == "gemini/gemini-2.5-flash":
+            raise NotFoundError("This model models/gemini-2.5-flash is no longer available")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Groq OK"))]
+        )
+
+    nf_settings = Settings(
+        DATABASE_URL="sqlite:///:memory:",
+        LLM_MODE="live",
+        LLM_MODELS="gemini/gemini-2.5-flash,groq/openai/gpt-oss-120b",
+        GEMINI_API_KEYS="g1,g2,g3",
+        GROQ_API_KEYS="gr1",
+        LLM_KEY_RETRIES=1,
+        LLM_RETRY_DELAY_SECONDS=0.0,
+    )
+    nf_client = LLMClient(settings=nf_settings, clock=lambda: now[0])
+    monkeypatch.setattr("litellm.completion", dead_model_then_groq)
+    assert nf_client.complete_text("Sys", "Ping") == "Groq OK"
+    assert nf_calls == ["gemini/gemini-2.5-flash", "groq/openai/gpt-oss-120b"]
+    # Next turn skips dead gemini model completely
+    nf_calls.clear()
+    assert nf_client.complete_text("Sys", "Ping 2") == "Groq OK"
+    assert nf_calls == ["groq/openai/gpt-oss-120b"]
 
     # Provider rejecting reasoning_effort falls back cleanly and caches the model
     class UnsupportedParamsError(Exception):

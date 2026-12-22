@@ -141,6 +141,8 @@ _AUTH_STATUS_CODES = frozenset({401, 403})
 _AUTH_CLASS_NAMES = frozenset(
     {"AuthenticationError", "InvalidAPIKey", "PermissionDeniedError"}
 )
+_NOT_FOUND_STATUS_CODES = frozenset({404})
+_NOT_FOUND_CLASS_NAMES = frozenset({"NotFoundError"})
 _AUTH_TEXT_MARKERS = (
     "401",
     "403",
@@ -207,6 +209,22 @@ def _is_auth_error(exc: Exception) -> bool:
             return True
     msg_lower = str(exc).lower()
     return any(marker in msg_lower for marker in _AUTH_TEXT_MARKERS)
+
+
+def _is_model_not_found_error(exc: Exception) -> bool:
+    """Return True when a provider reports the model itself is missing/deprecated (404)."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code in _NOT_FOUND_STATUS_CODES:
+        return True
+    for cls in type(exc).__mro__:
+        if cls.__name__ in _NOT_FOUND_CLASS_NAMES:
+            return True
+    msg_lower = str(exc).lower()
+    return (
+        "no longer available" in msg_lower
+        or "model_not_found" in msg_lower
+        or "model not found" in msg_lower
+    )
 
 
 class ProviderKeyPool:
@@ -302,6 +320,9 @@ class LLMClient:
         )
         self._unsupported_lock = threading.Lock()
         self._models_without_reasoning_effort: set[str] = set()
+        self._models_without_json_object: set[str] = set()
+        self._model_cooldown_until: dict[str, float] = {}
+        self._clock = clock or time.monotonic
         self.last_model_used: Optional[str] = None
         self.last_used_route: Optional[tuple[str, str]] = None
 
@@ -312,17 +333,28 @@ class LLMClient:
         *,
         max_tokens: Optional[int] = None,
         reasoning_effort: Optional[str] = None,
+        json_mode: bool = False,
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {"timeout": self.timeout_seconds}
         if api_key:
             kwargs["api_key"] = api_key
         if max_tokens is not None:
             kwargs["max_tokens"] = int(max_tokens)
+        provider = _detect_provider(model)
         if reasoning_effort:
             with self._unsupported_lock:
                 skip_reasoning = model in self._models_without_reasoning_effort
             if not skip_reasoning:
                 kwargs["reasoning_effort"] = reasoning_effort
+                # LiteLLM's client-side validator rejects reasoning_effort on groq/
+                # unless explicitly allowed, even though Groq's OpenAI-compatible API supports it.
+                if provider == "groq":
+                    kwargs["allowed_openai_params"] = ["reasoning_effort"]
+        if json_mode and provider == "groq":
+            with self._unsupported_lock:
+                skip_json = model in self._models_without_json_object
+            if not skip_json:
+                kwargs["response_format"] = {"type": "json_object"}
         return kwargs
 
     def _invoke_completion(
@@ -336,70 +368,64 @@ class LLMClient:
     ) -> Any:
         """Invoke ``litellm.completion`` with per-attempt latency logging and safe kwarg fallback."""
         call_kwargs = dict(kwargs)
-        t0 = time.perf_counter()
-        try:
-            response = litellm.completion(
-                model=model, messages=messages, **call_kwargs
-            )
-        except Exception as exc:
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            if "reasoning_effort" in call_kwargs and _is_unsupported_kwarg_error(
-                exc, "reasoning_effort"
-            ):
+        while True:
+            t0 = time.perf_counter()
+            try:
+                response = litellm.completion(
+                    model=model, messages=messages, **call_kwargs
+                )
+            except Exception as exc:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if "reasoning_effort" in call_kwargs and _is_unsupported_kwarg_error(
+                    exc, "reasoning_effort"
+                ):
+                    logger.info(
+                        "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f "
+                        "reasoning_effort_unsupported=true; retrying without reasoning_effort",
+                        task,
+                        model,
+                        attempt,
+                        elapsed_ms,
+                    )
+                    with self._unsupported_lock:
+                        self._models_without_reasoning_effort.add(model)
+                    call_kwargs.pop("reasoning_effort", None)
+                    call_kwargs.pop("allowed_openai_params", None)
+                    continue
+                if "response_format" in call_kwargs and _is_unsupported_kwarg_error(
+                    exc, "response_format"
+                ):
+                    logger.info(
+                        "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f "
+                        "response_format_unsupported=true; retrying without response_format",
+                        task,
+                        model,
+                        attempt,
+                        elapsed_ms,
+                    )
+                    with self._unsupported_lock:
+                        self._models_without_json_object.add(model)
+                    call_kwargs.pop("response_format", None)
+                    continue
+
                 logger.info(
-                    "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f "
-                    "reasoning_effort_unsupported=true; retrying without reasoning_effort",
+                    "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=error",
                     task,
                     model,
                     attempt,
                     elapsed_ms,
                 )
-                with self._unsupported_lock:
-                    self._models_without_reasoning_effort.add(model)
-                call_kwargs.pop("reasoning_effort", None)
-                t_retry = time.perf_counter()
-                try:
-                    response = litellm.completion(
-                        model=model, messages=messages, **call_kwargs
-                    )
-                except Exception:
-                    retry_ms = (time.perf_counter() - t_retry) * 1000.0
-                    logger.info(
-                        "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=error",
-                        task,
-                        model,
-                        attempt,
-                        retry_ms,
-                    )
-                    raise
-                retry_ms = (time.perf_counter() - t_retry) * 1000.0
-                logger.info(
-                    "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=ok",
-                    task,
-                    model,
-                    attempt,
-                    retry_ms,
-                )
-                return response
+                raise
 
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             logger.info(
-                "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=error",
+                "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=ok",
                 task,
                 model,
                 attempt,
                 elapsed_ms,
             )
-            raise
-
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        logger.info(
-            "[LLM] task=%s model=%s attempt=%d elapsed_ms=%.1f status=ok",
-            task,
-            model,
-            attempt,
-            elapsed_ms,
-        )
-        return response
+            return response
 
     def get_pool_summary(self) -> dict[str, int]:
         """Return key counts per provider (never exposes raw API keys)."""
@@ -710,11 +736,19 @@ class LLMClient:
         if not models:
             raise RuntimeError("No LLM models configured in LLM_MODELS")
 
+        now = self._clock()
+        active_models = [
+            m for m in models if self._model_cooldown_until.get(m, 0.0) <= now
+        ]
+        # Fall back to trying all models if every configured model is cooling down
+        ordered_models = active_models or list(models)
+
         model_failures: list[str] = []
-        for model in models:
+        for model in ordered_models:
             provider = _detect_provider(model)
             key_candidates = self.key_pool.iter_keys(provider)
             key_failures: list[str] = []
+            model_missing = False
 
             for key_idx, api_key in key_candidates:
                 key_label = (
@@ -730,6 +764,7 @@ class LLMClient:
                     try:
                         result = execute_on_route(model, api_key, key_label)
                         self.key_pool.mark_success(provider, key_idx)
+                        self._model_cooldown_until.pop(model, None)
                         self.last_model_used = model
                         self.last_used_route = (model, key_label)
                         logger.info(
@@ -758,17 +793,28 @@ class LLMClient:
                         break
                     except Exception as exc:
                         auth_err = _is_auth_error(exc)
+                        not_found_err = _is_model_not_found_error(exc)
                         safe_msg = self._sanitize_error_text(str(exc))
                         logger.warning(
-                            "LLM %s failed on model=%s key=%s (attempt %d/%d, auth_error=%s): %s",
+                            "LLM %s failed on model=%s key=%s (attempt %d/%d, auth_error=%s, not_found=%s): %s",
                             operation_name,
                             model,
                             key_label,
                             attempt + 1,
                             max_attempts,
                             auth_err,
+                            not_found_err,
                             safe_msg,
                         )
+                        if not_found_err:
+                            cooldown = max(
+                                float(self.settings.LLM_KEY_COOLDOWN_SECONDS), 300.0
+                            )
+                            self._model_cooldown_until[model] = self._clock() + cooldown
+                            self.key_pool.mark_failure(provider, key_idx, cooldown)
+                            key_failures.append(f"{key_label}: {safe_msg}")
+                            model_missing = True
+                            break
                         if not auth_err and (attempt + 1) < max_attempts:
                             delay = float(self.settings.LLM_RETRY_DELAY_SECONDS)
                             if delay > 0:
@@ -780,6 +826,8 @@ class LLMClient:
                         self.key_pool.mark_failure(provider, key_idx, cooldown)
                         key_failures.append(f"{key_label}: {safe_msg}")
                         break
+                if model_missing:
+                    break
 
             summary_err = "; ".join(key_failures)
             logger.warning(
@@ -820,6 +868,7 @@ class LLMClient:
                 api_key,
                 max_tokens=max_tokens,
                 reasoning_effort=reasoning_effort,
+                json_mode=True,
             )
             response = self._invoke_completion(
                 task=task,
@@ -861,6 +910,7 @@ class LLMClient:
                 api_key,
                 max_tokens=max_tokens,
                 reasoning_effort=reasoning_effort,
+                json_mode=True,
             )
             attempt_messages: list[dict[str, str]] = [
                 {"role": "system", "content": augmented_system},
