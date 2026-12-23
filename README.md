@@ -85,16 +85,16 @@ During live deployment against `https://backend.kipps.ai` (API spec captured in 
 
 ## Workflow & Live Product Screenshots Gallery
 
-Drop the 6 captured PNGs into [`docs/assets/`](docs/assets/) using the exact filenames below to populate the full visual gallery:
+Live captures from **Kipps.AI**, **WhatsApp Business**, and the deployed **OpsPilot** dashboard *(phone numbers redacted)*:
 
 | # | Preview | Caption |
 | --- | --- | --- |
-| 1 | ![Kipps Workflow Campaign](docs/assets/01-kipps-campaign-workflow.png) | **Kipps.AI Workflow Campaign** (`API / Webhook` → `WhatsApp Template` + Parameter Mapping for `opspilot_order_escalation_update` & `opspilot_quote_followup`) |
-| 2 | ![Kipps CRM Contacts](docs/assets/02-kipps-crm-contacts.png) | **Kipps.AI Contacts CRM** synced with `lead_stage`, `owner_brief`, `next_best_action`, custom fields, and 15 lifecycle tags |
-| 3 | ![WhatsApp Quote and Multilingual](docs/assets/03-whatsapp-quote-and-multilingual.png) | **Live WhatsApp Conversation** showing 1-SKU GST PDF quote delivery, Roman Marathi/Hinglish script mirroring, and deterministic guardrail block |
-| 4 | ![Dashboard Pipeline and Metrics](docs/assets/04-dashboard-pipeline-and-metrics.png) | **OpsPilot Operations Dashboard** with Kanban pipeline board, live database-backed metrics strip, and `Sheet Live` catalogue sync indicator |
-| 5 | ![Owner Counter-Offer and Won Gate](docs/assets/05-owner-counter-offer-and-won.png) | **Human-in-the-Loop Escalation Panel** featuring owner **Approve**, **Counter-Offer (`12%`)**, and payment-verified **`WON`** gate with UTR reference |
-| 6 | ![Follow-Up Queue and LangGraph Trace](docs/assets/06-followup-queue-and-trace.png) | **Follow-Up Queue & LangGraph Trace** showing delivery status pills, fast-forward demo clock, and step-by-step execution timings |
+| 1 | ![Kipps Workflow Campaigns](docs/assets/01-kipps-campaign-workflow.png) | **Kipps.AI Workflow Campaigns** — Campaigns dashboard showing both active Workflow campaigns (`OpsPilot_Quote_Follow-up` and `OpsPilot_Escalation_Approval`, Status: `Active`) |
+| 2 | ![Kipps CRM Contacts](docs/assets/02-kipps-crm-contacts.png) | **Kipps.AI Contacts CRM** — Synced WhatsApp contact view with `Tags (16)`, `Custom Fields (13)`, and lifecycle tags (`Bulk Order`, `Discount Requested`, `Hot Lead`, `Lang:EN/HI/MR`, `Owner Reviewed`, `Payment Claimed - Verify`, `Payment Verified`) |
+| 3 | ![Live WhatsApp Hinglish Quote](docs/assets/03-whatsapp-quote-and-multilingual.png) | **Live WhatsApp Conversation (Hinglish)** — Automatic 1-SKU quote promotion (`QT-CF3F1848`), stock/backorder split (`5` available / `10` backorder / `5 days`), deterministic 10% bulk discount & 18% GST (`₹4,77,900`), and clickable signed GST PDF link |
+| 4 | ![Dashboard Pipeline and Metrics](docs/assets/04-dashboard-pipeline-and-metrics.png) | **OpsPilot Operations Dashboard** — `Kipps Live`, `AI Ready`, `Sheet Live (6)`, `Live Quota: 0 / 50`, Kanban pipeline board, live database-backed metrics strip, and Owner Stage Controls with payment-verified `WON` gate |
+| 5 | ![Owner Counter-Offer and Won Gate](docs/assets/05-owner-counter-offer-and-won.png) | **Human-in-the-Loop Escalation Panel** — Structured English `HI_LATN` Owner Brief (`18.0%` discount exceeding `10.0%` cap), `Counter %` input + **Send Counter-Offer**, **Payment received & verified (required for WON)** + UTR, and Approve / Mark Won / Mark Lost controls |
+| 6 | ![Follow-Up Queue and Voice Fallback](docs/assets/06-followup-queue-and-trace.png) | **Follow-Up Queue & Voice Fallback** — Scheduled Steps 1–3 (`WHATSAPP → WHATSAPP → VOICE`) in Hindi for `QT-CF3F1848`, `PENDING` status pills, **Sync Delivery Status**, **Run Due Jobs**, **Fast-Forward Next Step**, and Voice outcome triggers |
 
 ---
 
@@ -275,6 +275,5 @@ Use [`docs/apex_catalog_sheet.csv`](docs/apex_catalog_sheet.csv) (`sku,name,cate
 ## Additional Documentation
 
 - **Kipps.AI & Render Deployment Playbook:** [`docs/kipps_setup_guide.md`](docs/kipps_setup_guide.md)
-- **3-Minute Demo Script:** [`docs/demo_script.md`](docs/demo_script.md)
 - **Kipps OpenAPI v1 Snapshot:** [`docs/kipps_openapi_v1.yaml`](docs/kipps_openapi_v1.yaml)
 - **Google Sheet Catalogue Template:** [`docs/apex_catalog_sheet.csv`](docs/apex_catalog_sheet.csv)
