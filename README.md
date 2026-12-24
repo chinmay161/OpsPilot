@@ -19,13 +19,9 @@ OpsPilot turns **WhatsApp** into a guarded, auditable B2B sales & operations pip
 
 ## 🎬 Demo Video
 
-<!-- Option A — Native GitHub MP4 drop-in (drag & drop an .mp4 into a GitHub PR/Issue comment to get a user-attachments URL, then uncomment): -->
-<!-- https://github.com/user-attachments/assets/REPLACE_WITH_GITHUB_VIDEO_ID -->
+[![OpsPilot Live Demo Video](https://img.youtube.com/vi/yZkaOJEZL2M/maxresdefault.jpg)](https://youtu.be/yZkaOJEZL2M)
 
-<!-- Option B — Clickable YouTube thumbnail fallback (replace VIDEO_ID with your YouTube video ID, then uncomment): -->
-<!-- [![OpsPilot Live Demo Video](https://img.youtube.com/vi/VIDEO_ID/maxresdefault.jpg)](https://youtu.be/VIDEO_ID) -->
-
-> **Demo Video Slot:** Final end-to-end walkthrough video (WhatsApp EN/HI/MR quote + guardrail escalation + Owner counter-offer + Kipps CRM sync + follow-up queue) will be embedded here.
+Watch the full end-to-end walkthrough on YouTube: [https://youtu.be/yZkaOJEZL2M](https://youtu.be/yZkaOJEZL2M)
 
 ---
 
